@@ -158,7 +158,7 @@ function normalizeProfile(input, { budgetField = "default_budget", requireAddres
     address: null,
   };
 
-  if (requireAddress && input.address === undefined) {
+  if (requireAddress && (input.address === undefined || input.address === null)) {
     throw invalidRequest("A delivery address is required.");
   }
   if (input.address !== undefined) {
@@ -254,19 +254,17 @@ async function readProfile(client, userId) {
     throw new AuthServiceError(404, "profile_not_found", "Profile was not found.");
   }
 
-  const [allergenResult, addressResult] = await Promise.all([
-    client.query(
-      `SELECT allergen FROM twiggie_commerce.user_profile_allergens
-       WHERE user_id = $1 ORDER BY allergen`,
-      [userId],
-    ),
-    client.query(
-      `SELECT id, address_line, city, latitude, longitude
-       FROM twiggie_commerce.user_addresses
-       WHERE user_id = $1 AND is_default`,
-      [userId],
-    ),
-  ]);
+  const allergenResult = await client.query(
+    `SELECT allergen FROM twiggie_commerce.user_profile_allergens
+     WHERE user_id = $1 ORDER BY allergen`,
+    [userId],
+  );
+  const addressResult = await client.query(
+    `SELECT id, address_line, city, latitude, longitude
+     FROM twiggie_commerce.user_addresses
+     WHERE user_id = $1 AND is_default`,
+    [userId],
+  );
   return profileResponse(
     profileResult.rows[0],
     allergenResult.rows.map((row) => row.allergen),
@@ -422,6 +420,11 @@ export function createAuthService({
 
     async updateProfile(userId, patch) {
       return withTransaction(pool, async (client) => {
+        await client.query(
+          `SELECT user_id FROM twiggie_commerce.user_profiles
+           WHERE user_id = $1 FOR UPDATE`,
+          [userId],
+        );
         const currentProfile = await readProfile(client, userId);
         const next = validateProfilePatch(patch, currentProfile);
         await client.query(

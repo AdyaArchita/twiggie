@@ -61,3 +61,35 @@ test("signed tokens with non-object headers or payloads are rejected", () => {
     (error) => error.code === "invalid_token",
   );
 });
+
+test("tokens signed with another secret or unexpected algorithm are invalid", () => {
+  const secret = Buffer.alloc(32, 0x5c).toString("base64url");
+  const anotherSecret = Buffer.alloc(32, 0x6d).toString("base64url");
+  const token = issueAccessToken(randomUUID(), secret);
+  const sign = (header, payload) => {
+    const content = [
+      Buffer.from(JSON.stringify(header)).toString("base64url"),
+      Buffer.from(JSON.stringify(payload)).toString("base64url"),
+    ].join(".");
+    const signature = createHmac("sha256", secret).update(content).digest("base64url");
+    return `${content}.${signature}`;
+  };
+  const unexpectedAlgorithmToken = sign(
+    { alg: "none", typ: "JWT" },
+    {
+      sub: randomUUID(),
+      iss: "twiggie-api",
+      aud: "twiggie-api",
+      exp: Math.floor(Date.now() / 1000) + 60,
+    },
+  );
+
+  assert.throws(
+    () => verifyAccessToken(token, anotherSecret),
+    (error) => error.code === "invalid_token",
+  );
+  assert.throws(
+    () => verifyAccessToken(unexpectedAlgorithmToken, secret),
+    (error) => error.code === "invalid_token",
+  );
+});

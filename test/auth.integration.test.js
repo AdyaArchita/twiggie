@@ -108,6 +108,27 @@ test("auth, evaluation tokens and profiles work on twiggie-dev", {
     });
     assert.equal(staleAddressUpdate.status, 400);
 
+    const [budgetPatch, allergenPatch] = await Promise.all([
+      request("/api/me/profile", {
+        method: "PATCH",
+        token: evalResult.token,
+        body: { default_budget: 725 },
+      }),
+      request("/api/me/profile", {
+        method: "PATCH",
+        token: evalResult.token,
+        body: { allergens: ["mustard"] },
+      }),
+    ]);
+    assert.equal(budgetPatch.status, 200);
+    assert.equal(allergenPatch.status, 200);
+    const concurrentProfileResponse = await request("/api/me/profile", {
+      token: evalResult.token,
+    });
+    const concurrentProfile = await concurrentProfileResponse.json();
+    assert.equal(concurrentProfile.default_budget, 725);
+    assert.deepEqual(concurrentProfile.allergens, ["mustard"]);
+
     const signupResponse = await request("/api/auth/signup", {
       method: "POST",
       body: {

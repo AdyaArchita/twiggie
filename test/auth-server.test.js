@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
+import { randomBytes } from "node:crypto";
+import { EventEmitter, once } from "node:events";
 import { test } from "node:test";
+import { createAuthService } from "../src/auth-service.js";
 import { createApiServer } from "../src/server.js";
 
 async function withServer(options, run) {
@@ -17,6 +19,109 @@ async function withServer(options, run) {
     await closed;
   }
 }
+
+test("signup rejects an explicitly null address", async () => {
+  const authService = createAuthService({
+    pool: { connect: async () => { throw new Error("Database should not be used."); } },
+    tokenSecret: randomBytes(32).toString("base64url"),
+  });
+
+  await withServer({ authService, checkDatabase: async () => {} }, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/auth/signup`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "signup@example.test",
+        password: "correct horse battery staple",
+        profile: {
+          diet: "veg",
+          allergens: [],
+          city: "Bengaluru",
+          default_budget: 500,
+          address: null,
+        },
+      }),
+    });
+
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), {
+      error: {
+        code: "invalid_request",
+        message: "A delivery address is required.",
+      },
+    });
+  });
+});
+
+test("oversized JSON request bodies receive a 413 response", async () => {
+  await withServer({
+    authService: {
+      async createEvalToken() {
+        throw new Error("Oversized body should not reach authentication.");
+      },
+    },
+    checkDatabase: async () => {},
+  }, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/eval/token`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        diet: "veg",
+        allergens: [],
+        city: "Bengaluru",
+        budget: 500,
+        extra: "x".repeat(17 * 1024),
+      }),
+    });
+
+    assert.equal(response.status, 413);
+    assert.deepEqual(await response.json(), {
+      error: {
+        code: "request_too_large",
+        message: "Request body is too large.",
+      },
+    });
+  });
+});
+
+test("auth pool uses injected factory, timeouts, and one error listener", async () => {
+  const previousSecret = process.env.AUTH_TOKEN_SECRET;
+  process.env.AUTH_TOKEN_SECRET = randomBytes(32).toString("base64url");
+  let pool;
+  let poolOptions;
+
+  try {
+    await withServer({
+      getDatabaseUrl: () => "postgres://twiggie-dev.invalid/db",
+      createPool: (options) => {
+        poolOptions = options;
+        pool = new EventEmitter();
+        pool.connect = async () => { throw new Error("Database should not be used."); };
+        return pool;
+      },
+      checkDatabase: async () => {},
+    }, async (baseUrl) => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const response = await fetch(`${baseUrl}/api/me/profile`, {
+          headers: { authorization: "Bearer invalid" },
+        });
+        assert.equal(response.status, 401);
+      }
+
+      assert.equal(poolOptions.connectionString, "postgres://twiggie-dev.invalid/db");
+      assert.equal(poolOptions.connectionTimeoutMillis, 5_000);
+      assert.equal(poolOptions.statement_timeout, 5_000);
+      assert.equal(poolOptions.query_timeout, 5_000);
+      assert.equal(pool.listenerCount("error"), 1);
+    });
+  } finally {
+    if (previousSecret === undefined) {
+      delete process.env.AUTH_TOKEN_SECRET;
+    } else {
+      process.env.AUTH_TOKEN_SECRET = previousSecret;
+    }
+  }
+});
 
 test("evaluation-token rate limiting ignores spoofed X-Forwarded-For prefixes", async () => {
   let issued = 0;

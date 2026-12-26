@@ -187,10 +187,18 @@ export function createApiServer({
       );
     }
 
-    authPool ??= new Pool({ connectionString: getDatabaseUrl(), max: 4 });
-    authPool.on("error", (error) => {
-      reportDatabaseFailure(log, "database_auth_pool_error", error);
-    });
+    if (!authPool) {
+      authPool = createPool({
+        connectionString: getDatabaseUrl(),
+        max: 4,
+        connectionTimeoutMillis: databaseConnectTimeoutMs,
+        statement_timeout: databaseStatementTimeoutMs,
+        query_timeout: databaseStatementTimeoutMs,
+      });
+      authPool.on("error", (error) => {
+        reportDatabaseFailure(log, "database_auth_pool_error", error);
+      });
+    }
     resolvedAuthService = createAuthService({
       pool: authPool,
       tokenSecret: process.env.AUTH_TOKEN_SECRET,
