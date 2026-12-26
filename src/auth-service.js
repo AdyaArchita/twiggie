@@ -6,17 +6,10 @@ import {
   verifyAccessToken,
   verifyPassword,
 } from "./auth-crypto.js";
+import { CANONICAL_ALLERGENS } from "./allergens.js";
 
 const allowedDiets = new Set(["veg", "jain", "eggetarian", "nonveg"]);
-const canonicalAllergens = [
-  "dairy",
-  "egg",
-  "gluten",
-  "peanut",
-  "shellfish",
-  "soy",
-  "tree_nut",
-];
+const canonicalAllergens = CANONICAL_ALLERGENS;
 const allergenAliases = new Map([
   ["dairy", ["dairy"]],
   ["egg", ["egg"]],

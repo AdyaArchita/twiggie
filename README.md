@@ -72,3 +72,27 @@ uses the socket peer. Render documents that inbound traffic passes through its
 proxy, but its public docs do not specify the forwarded-chain ordering. Verify
 the header behavior in the deployed service before relying on IP-based limits
 as a security boundary.
+
+## Catalog read API
+
+Restaurant search and menus require the authenticated user's bearer token.
+Diet and allergen restrictions from that user's profile are always applied;
+the default budget also limits results unless `max_price` is supplied.
+`max_price` is an item-price ceiling in rupees and may be higher than the
+profile default; the API only browses catalogue items and does not authorize or
+place an order.
+
+- `GET /api/restaurants` supports `cuisine`, `veg` (`veg`, `egg` or `nonveg`),
+  `max_price`, `min_rating`, `max_eta_minutes`, `open_now`, `page` and `limit`.
+- `GET /api/restaurants/:id/menu` returns the restaurant's profile-filtered
+  dishes and supports `veg`, `max_price`, `min_rating`, `max_eta_minutes`,
+  `page` and `limit`.
+
+Both return a paginated `items` array with `page`, `page_size`, `total` and
+`total_pages`. Limits default to 20 and are capped at 100. Restaurant search
+uses the authenticated profile city; ETA filters require delivery-address
+coordinates. Search and menu results omit restaurant descriptions, which
+contain untrusted dataset text. Prices come from the server-side catalogue in
+paise. Opening status uses `Asia/Kolkata`; ETA is an estimate based on
+straight-line distance at an assumed 20 km/h, as detailed in
+[`data/README.md`](./data/README.md).
