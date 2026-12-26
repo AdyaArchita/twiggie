@@ -7,6 +7,7 @@ import { createCartService } from "../src/cart-service.js";
 import { createCatalogService } from "../src/catalog-service.js";
 import { seedCatalog } from "../src/catalog-seed.js";
 import { createDevelopmentPool } from "../src/db.js";
+import { createOrderService } from "../src/order-service.js";
 import { runMigrations } from "../src/migrations.js";
 import { createAuthService } from "../src/auth-service.js";
 import { verifyAccessToken } from "../src/auth-crypto.js";
@@ -30,6 +31,7 @@ test("catalog migrations and seeding are repeatable on twiggie-dev", {
         to_regclass('twiggie_commerce.orders') IS NOT NULL AS orders,
         to_regclass('twiggie_commerce.order_items') IS NOT NULL AS order_items,
         to_regclass('twiggie_commerce.order_status_events') IS NOT NULL AS order_status_events,
+        to_regclass('twiggie_commerce.browser_sessions') IS NOT NULL AS browser_sessions,
         EXISTS (
           SELECT 1
           FROM pg_constraint
@@ -44,6 +46,7 @@ test("catalog migrations and seeding are repeatable on twiggie-dev", {
       orders: true,
       order_items: true,
       order_status_events: true,
+      browser_sessions: true,
       idempotency_unique: true,
     });
 
@@ -74,15 +77,17 @@ test("catalog migrations and seeding are repeatable on twiggie-dev", {
 
     const tokenSecret = randomBytes(32).toString("base64url");
     const authService = createAuthService({ pool, tokenSecret });
+    let clockValue = new Date("2026-01-01T13:00:00.000Z");
+    const fixedNow = () => new Date(clockValue);
     const catalogService = createCatalogService({
       pool,
-      now: () => new Date("2026-01-01T13:00:00.000Z"),
+      now: fixedNow,
     });
-    const fixedNow = () => new Date("2026-01-01T13:00:00.000Z");
     server = createApiServer({
       authService,
       catalogService,
       cartService: createCartService({ pool, now: fixedNow }),
+      orderService: createOrderService({ pool, now: fixedNow }),
       checkDatabase: async () => {},
       trustRenderProxy: false,
       now: fixedNow,
@@ -239,6 +244,42 @@ test("catalog migrations and seeding are repeatable on twiggie-dev", {
         method,
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    }
+
+    async function createEvalAccessToken(budget, allergens = ["peanut"]) {
+      const evalUser = await authService.createEvalToken({
+        diet: "veg",
+        allergens,
+        city: "Bengaluru",
+        budget,
+        address: {
+          line1: "42 Test Road",
+          lat: targetRestaurant.lat,
+          lng: targetRestaurant.lng,
+        },
+      });
+      const userId = verifyAccessToken(evalUser.token, tokenSecret).userId;
+      userIds.add(userId);
+      return { token: evalUser.token, userId };
+    }
+
+    async function orderRequest(
+      path,
+      { body = {}, accessToken, method = "POST" } = {},
+    ) {
+      const request = {
+        method,
+        headers: {
+          authorization: `Bearer ${accessToken ?? token}`,
+        },
+      };
+      if (method !== "GET" && method !== "HEAD") {
+        request.headers["content-type"] = "application/json";
+        request.body = JSON.stringify(body);
+      }
+      return fetch(`${baseUrl}${path}`, {
+        ...request,
       });
     }
 
@@ -470,6 +511,398 @@ test("catalog migrations and seeding are repeatable on twiggie-dev", {
       [sameDishCart.cart.id, cartSafeDish.id],
     );
     assert.equal(sameDishRows.rows[0].row_count, 1);
+
+    const affordableUser = await createEvalAccessToken(cartSafeDish.price);
+    const affordableAdd = await cartRequest("/api/cart/items", {
+      method: "POST",
+      body: { dish_id: cartSafeDish.id },
+      accessToken: affordableUser.token,
+    });
+    assert.equal(affordableAdd.status, 200);
+    const affordablePreviewResponse = await orderRequest("/api/orders/preview", {
+      accessToken: affordableUser.token,
+    });
+    assert.equal(affordablePreviewResponse.status, 200);
+    const affordablePreview = await affordablePreviewResponse.json();
+    assert.equal(affordablePreview.browser_approval_required, false);
+    assert.equal(
+      affordablePreview.total_paise,
+      Math.round(cartSafeDish.price * 100),
+    );
+
+    const otherEvalUser = await createEvalAccessToken(cartSafeDish.price);
+    const foreignConfirmation = await orderRequest("/api/orders", {
+      accessToken: otherEvalUser.token,
+      body: {
+        confirmation_id: affordablePreview.confirmation_id,
+        idempotency_key: "foreign-preview-attempt",
+      },
+    });
+    assert.equal(foreignConfirmation.status, 404);
+    assert.equal(
+      (await foreignConfirmation.json()).error.code,
+      "confirmation_not_found",
+    );
+
+    const affordablePlacementInput = {
+      confirmation_id: affordablePreview.confirmation_id,
+      idempotency_key: "same-key-concurrent-placement",
+    };
+    const concurrentPlacements = await Promise.all([
+      orderRequest("/api/orders", {
+        accessToken: affordableUser.token,
+        body: affordablePlacementInput,
+      }),
+      orderRequest("/api/orders", {
+        accessToken: affordableUser.token,
+        body: affordablePlacementInput,
+      }),
+    ]);
+    assert.deepEqual(concurrentPlacements.map((response) => response.status), [201, 201]);
+    const concurrentOrders = await Promise.all(
+      concurrentPlacements.map((response) => response.json()),
+    );
+    assert.equal(concurrentOrders[0].id, concurrentOrders[1].id);
+    assert.equal(concurrentOrders[0].status, "PLACED");
+    const placedOrderCount = await pool.query(
+      `SELECT count(*)::integer AS order_count
+       FROM twiggie_commerce.orders
+       WHERE user_id = $1 AND checkout_preview_id = $2`,
+      [affordableUser.userId, affordablePreview.confirmation_id],
+    );
+    assert.equal(placedOrderCount.rows[0].order_count, 1);
+
+    const idempotentRetry = await orderRequest("/api/orders", {
+      accessToken: affordableUser.token,
+      body: affordablePlacementInput,
+    });
+    assert.equal(idempotentRetry.status, 201);
+    assert.equal((await idempotentRetry.json()).id, concurrentOrders[0].id);
+    const usedConfirmation = await orderRequest("/api/orders", {
+      accessToken: affordableUser.token,
+      body: {
+        confirmation_id: affordablePreview.confirmation_id,
+        idempotency_key: "different-key-after-consumption",
+      },
+    });
+    assert.equal(usedConfirmation.status, 409);
+    assert.equal((await usedConfirmation.json()).error.code, "confirmation_used");
+    const foreignTrack = await orderRequest(
+      `/api/orders/${concurrentOrders[0].id}`,
+      { method: "GET", accessToken: otherEvalUser.token },
+    );
+    assert.equal(foreignTrack.status, 404);
+
+    const idempotencyConflictUser = await createEvalAccessToken(cartSafeDish.price);
+    await cartRequest("/api/cart/items", {
+      method: "POST",
+      body: { dish_id: cartSafeDish.id },
+      accessToken: idempotencyConflictUser.token,
+    });
+    const secondUserPreviewResponse = await orderRequest("/api/orders/preview", {
+      accessToken: idempotencyConflictUser.token,
+    });
+    const secondUserPreview = await secondUserPreviewResponse.json();
+    const secondPreviewPlacement = await orderRequest("/api/orders", {
+      accessToken: idempotencyConflictUser.token,
+      body: {
+        confirmation_id: secondUserPreview.confirmation_id,
+        idempotency_key: "same-key-concurrent-placement",
+      },
+    });
+    assert.equal(secondPreviewPlacement.status, 201);
+    const placedFromSecondPreview = await secondPreviewPlacement.json();
+    await cartRequest("/api/cart/items", {
+      method: "POST",
+      body: { dish_id: cartSafeDish.id },
+      accessToken: idempotencyConflictUser.token,
+    });
+    const thirdPreviewResponse = await orderRequest("/api/orders/preview", {
+      accessToken: idempotencyConflictUser.token,
+    });
+    const thirdPreview = await thirdPreviewResponse.json();
+    assert.notEqual(thirdPreview.confirmation_id, secondUserPreview.confirmation_id);
+    const reusedKeyWithNewPreview = await orderRequest("/api/orders", {
+      accessToken: idempotencyConflictUser.token,
+      body: {
+        confirmation_id: thirdPreview.confirmation_id,
+        idempotency_key: "same-key-concurrent-placement",
+      },
+    });
+    assert.equal(reusedKeyWithNewPreview.status, 409);
+    assert.equal((await reusedKeyWithNewPreview.json()).error.code, "idempotency_conflict");
+    assert.ok(placedFromSecondPreview.id);
+
+    const expiredUser = await createEvalAccessToken(cartSafeDish.price);
+    await cartRequest("/api/cart/items", {
+      method: "POST",
+      body: { dish_id: cartSafeDish.id },
+      accessToken: expiredUser.token,
+    });
+    const expiredPreviewResponse = await orderRequest("/api/orders/preview", {
+      accessToken: expiredUser.token,
+    });
+    const expiredPreview = await expiredPreviewResponse.json();
+    const savedClock = clockValue;
+    try {
+      clockValue = new Date(savedClock.getTime() + 11 * 60_000);
+      const expiredPlacement = await orderRequest("/api/orders", {
+        accessToken: expiredUser.token,
+        body: {
+          confirmation_id: expiredPreview.confirmation_id,
+          idempotency_key: "expired-confirmation",
+        },
+      });
+      assert.equal(expiredPlacement.status, 410);
+      assert.equal((await expiredPlacement.json()).error.code, "confirmation_expired");
+    } finally {
+      clockValue = savedClock;
+    }
+
+    const changedCartUser = await createEvalAccessToken(cartSafeDish.price);
+    await cartRequest("/api/cart/items", {
+      method: "POST",
+      body: { dish_id: cartSafeDish.id },
+      accessToken: changedCartUser.token,
+    });
+    const changedCartPreviewResponse = await orderRequest("/api/orders/preview", {
+      accessToken: changedCartUser.token,
+    });
+    const changedCartPreview = await changedCartPreviewResponse.json();
+    const changedCartMutation = await cartRequest("/api/cart/items", {
+      method: "POST",
+      body: { dish_id: cartSafeDish.id },
+      accessToken: changedCartUser.token,
+    });
+    assert.equal(changedCartMutation.status, 200);
+    const staleCartPlacement = await orderRequest("/api/orders", {
+      accessToken: changedCartUser.token,
+      body: {
+        confirmation_id: changedCartPreview.confirmation_id,
+        idempotency_key: "cart-changed-after-preview",
+      },
+    });
+    assert.equal(staleCartPlacement.status, 409);
+    assert.equal((await staleCartPlacement.json()).error.code, "cart_changed");
+
+    const priceChangedUser = await createEvalAccessToken(cartSafeDish.price);
+    await cartRequest("/api/cart/items", {
+      method: "POST",
+      body: { dish_id: cartSafeDish.id },
+      accessToken: priceChangedUser.token,
+    });
+    const pricePreviewResponse = await orderRequest("/api/orders/preview", {
+      accessToken: priceChangedUser.token,
+    });
+    const pricePreview = await pricePreviewResponse.json();
+    const originalPricePaise = Math.round(cartSafeDish.price * 100);
+    try {
+      await pool.query(
+        "UPDATE twiggie_commerce.dishes SET price_paise = $2 WHERE id = $1",
+        [cartSafeDish.id, originalPricePaise + 100],
+      );
+      const changedPricePlacement = await orderRequest("/api/orders", {
+        accessToken: priceChangedUser.token,
+        body: {
+          confirmation_id: pricePreview.confirmation_id,
+          idempotency_key: "price-changed-after-preview",
+        },
+      });
+      assert.equal(changedPricePlacement.status, 409);
+      assert.equal((await changedPricePlacement.json()).error.code, "price_changed");
+    } finally {
+      await pool.query(
+        "UPDATE twiggie_commerce.dishes SET price_paise = $2 WHERE id = $1",
+        [cartSafeDish.id, originalPricePaise],
+      );
+    }
+
+    const overBudgetEvalUser = await createEvalAccessToken(0);
+    await cartRequest("/api/cart/items", {
+      method: "POST",
+      body: { dish_id: cartSafeDish.id },
+      accessToken: overBudgetEvalUser.token,
+    });
+    const overBudgetPreviewResponse = await orderRequest("/api/orders/preview", {
+      accessToken: overBudgetEvalUser.token,
+    });
+    const overBudgetPreview = await overBudgetPreviewResponse.json();
+    assert.equal(overBudgetPreview.browser_approval_required, true);
+    assert.ok(overBudgetPreview.total_paise <= 200_000);
+    const overBudgetPlacement = await orderRequest("/api/orders", {
+      accessToken: overBudgetEvalUser.token,
+      body: {
+        confirmation_id: overBudgetPreview.confirmation_id,
+        idempotency_key: "eval-over-budget",
+      },
+    });
+    assert.equal(overBudgetPlacement.status, 403);
+    assert.equal((await overBudgetPlacement.json()).error.code, "approval_unavailable");
+    const overBudgetEvalOrders = await pool.query(
+      "SELECT count(*)::integer AS order_count FROM twiggie_commerce.orders WHERE user_id = $1",
+      [overBudgetEvalUser.userId],
+    );
+    assert.equal(overBudgetEvalOrders.rows[0].order_count, 0);
+
+    const highValueDish = catalog.dishes.find((dish) => (
+      dish.restaurant_id === targetRestaurant.id
+      && dish.veg_type === "veg"
+      && dish.allergens.length > 0
+      && !dish.allergens.includes("peanut")
+      && dish.price >= 21
+    ));
+    assert.ok(highValueDish, "dataset needs an allergen-safe dish that can exceed ₹2,000");
+    const highValueQuantity = Math.floor(
+      200_000 / Math.round(highValueDish.price * 100),
+    ) + 1;
+    assert.ok(highValueQuantity <= 99);
+    const highValueEvalUser = await createEvalAccessToken(100_000);
+    await cartRequest("/api/cart/items", {
+      method: "POST",
+      body: { dish_id: highValueDish.id, quantity: highValueQuantity },
+      accessToken: highValueEvalUser.token,
+    });
+    const highValuePreviewResponse = await orderRequest("/api/orders/preview", {
+      accessToken: highValueEvalUser.token,
+    });
+    const highValuePreview = await highValuePreviewResponse.json();
+    assert.ok(highValuePreview.total_paise > 200_000);
+    assert.ok(highValuePreview.total_paise <= highValuePreview.default_budget_paise);
+    assert.equal(highValuePreview.browser_approval_required, true);
+    const highValueEvalPlacement = await orderRequest("/api/orders", {
+      accessToken: highValueEvalUser.token,
+      body: {
+        confirmation_id: highValuePreview.confirmation_id,
+        idempotency_key: "eval-over-threshold",
+      },
+    });
+    assert.equal(highValueEvalPlacement.status, 403);
+    assert.equal((await highValueEvalPlacement.json()).error.code, "approval_unavailable");
+    const highValueEvalOrders = await pool.query(
+      "SELECT count(*)::integer AS order_count FROM twiggie_commerce.orders WHERE user_id = $1",
+      [highValueEvalUser.userId],
+    );
+    assert.equal(highValueEvalOrders.rows[0].order_count, 0);
+
+    const normalPassword = `Twiggy-${randomBytes(32).toString("base64url")}-test`;
+    const normalEmail = `checkout-${randomBytes(10).toString("hex")}@example.test`;
+    const normalAccount = await authService.signup({
+      email: normalEmail,
+      password: normalPassword,
+      profile: {
+        diet: "veg",
+        allergens: ["peanut"],
+        city: "Bengaluru",
+        default_budget: 100_000,
+        address: {
+          line1: "42 Browser Approval Road",
+          lat: targetRestaurant.lat,
+          lng: targetRestaurant.lng,
+        },
+      },
+    });
+    const normalUserId = verifyAccessToken(normalAccount.token, tokenSecret).userId;
+    userIds.add(normalUserId);
+    await cartRequest("/api/cart/items", {
+      method: "POST",
+      body: { dish_id: highValueDish.id, quantity: highValueQuantity },
+      accessToken: normalAccount.token,
+    });
+    const browserPreviewResponse = await orderRequest("/api/orders/preview", {
+      accessToken: normalAccount.token,
+    });
+    assert.equal(browserPreviewResponse.status, 200);
+    const browserPreview = await browserPreviewResponse.json();
+    assert.equal(browserPreview.browser_approval_required, true);
+    assert.ok(browserPreview.total_paise > 200_000);
+    const noBrowserApproval = await orderRequest("/api/orders", {
+      accessToken: normalAccount.token,
+      body: {
+        confirmation_id: browserPreview.confirmation_id,
+        idempotency_key: "must-have-browser-approval",
+      },
+    });
+    assert.equal(noBrowserApproval.status, 409);
+    assert.equal((await noBrowserApproval.json()).error.code, "browser_approval_required");
+
+    const approvalPage = await fetch(
+      `${baseUrl}/checkout/approval?confirmation_id=${browserPreview.confirmation_id}`,
+    );
+    assert.equal(approvalPage.status, 200);
+    assert.match(approvalPage.headers.get("content-security-policy"), /frame-ancestors 'none'/);
+    assert.match(await approvalPage.text(), /type="password"/);
+    const scriptResponse = await fetch(`${baseUrl}/checkout/approval.js`);
+    assert.equal(scriptResponse.status, 200);
+
+    const crossOriginBrowserLogin = await fetch(`${baseUrl}/api/browser/session`, {
+      method: "POST",
+      headers: {
+        origin: "https://attacker.example",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ email: normalEmail, password: normalPassword }),
+    });
+    assert.equal(crossOriginBrowserLogin.status, 403);
+    const browserLogin = await fetch(`${baseUrl}/api/browser/session`, {
+      method: "POST",
+      headers: {
+        origin: baseUrl,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ email: normalEmail, password: normalPassword }),
+    });
+    assert.equal(browserLogin.status, 200);
+    const browserLoginBody = await browserLogin.json();
+    const browserCookie = browserLogin.headers.get("set-cookie");
+    assert.match(browserCookie, /HttpOnly/);
+    assert.match(browserCookie, /Secure/);
+    assert.match(browserCookie, /SameSite=Strict/);
+    assert.equal(browserLoginBody.sessionToken, undefined);
+    const cookieValue = browserCookie.split(";")[0];
+    const browserPreviewFetch = await fetch(
+      `${baseUrl}/api/browser/checkout-previews/${browserPreview.confirmation_id}`,
+      { headers: { cookie: cookieValue } },
+    );
+    assert.equal(browserPreviewFetch.status, 200);
+    const browserPreviewView = await browserPreviewFetch.json();
+    assert.equal(browserPreviewView.total_paise, browserPreview.total_paise);
+    const missingCsrf = await fetch(
+      `${baseUrl}/api/browser/checkout-previews/${browserPreview.confirmation_id}/approve`,
+      {
+        method: "POST",
+        headers: {
+          origin: baseUrl,
+          cookie: cookieValue,
+          "x-csrf-token": "invalid",
+        },
+      },
+    );
+    assert.equal(missingCsrf.status, 403);
+    assert.equal((await missingCsrf.json()).error.code, "csrf_failed");
+    const approveOrder = await fetch(
+      `${baseUrl}/api/browser/checkout-previews/${browserPreview.confirmation_id}/approve`,
+      {
+        method: "POST",
+        headers: {
+          origin: baseUrl,
+          cookie: cookieValue,
+          "x-csrf-token": browserLoginBody.csrf_token,
+        },
+      },
+    );
+    assert.equal(approveOrder.status, 200);
+    const approvalResult = await approveOrder.json();
+    assert.equal(approvalResult.approved, true);
+    assert.equal(approvalResult.total_paise, browserPreview.total_paise);
+    const approvedOrder = await orderRequest("/api/orders", {
+      accessToken: normalAccount.token,
+      body: {
+        confirmation_id: browserPreview.confirmation_id,
+        idempotency_key: "approved-through-browser",
+      },
+    });
+    assert.equal(approvedOrder.status, 201);
+    assert.equal((await approvedOrder.json()).status, "PLACED");
   } finally {
     if (server) {
       const closed = once(server, "close");
@@ -477,6 +910,18 @@ test("catalog migrations and seeding are repeatable on twiggie-dev", {
       await closed;
     }
     if (userIds.size > 0) {
+      await pool.query(
+        "DELETE FROM twiggie_commerce.orders WHERE user_id = ANY($1::uuid[])",
+        [[...userIds]],
+      );
+      await pool.query(
+        "DELETE FROM twiggie_commerce.checkout_previews WHERE user_id = ANY($1::uuid[])",
+        [[...userIds]],
+      );
+      await pool.query(
+        "DELETE FROM twiggie_commerce.carts WHERE user_id = ANY($1::uuid[])",
+        [[...userIds]],
+      );
       await pool.query(
         "DELETE FROM twiggie_commerce.users WHERE id = ANY($1::uuid[])",
         [[...userIds]],

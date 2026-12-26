@@ -1,9 +1,10 @@
 # Twiggy Genie
 
 This repository currently contains the health-check service, catalog migration
-and seed foundation, auth/profile API, catalog search/menu API, and single-
-restaurant cart API. Order checkout, the MCP server, and Genie agent are not
-implemented yet.
+and seed foundation, auth/profile API, catalog search/menu API, single-
+restaurant cart API, and checkout API. The MCP server and LLM-backed Genie
+application are not implemented yet; the checkout consent gate and MCP
+description strings are provided for their integration.
 
 ## Health endpoint
 
@@ -60,6 +61,9 @@ passwords or tokens.
 
 - `POST /api/auth/signup` creates a user, profile and default address.
 - `POST /api/auth/login` returns an access token.
+- `POST /api/browser/session` signs in a normal account for first-party browser
+  approval. It sets a `Secure`, `HttpOnly`, `SameSite=Strict` cookie and returns
+  a CSRF token; browser login is rate limited separately.
 - `POST /api/eval/token` creates a fresh evaluation user from the required
   `diet`, `allergens`, `city` and `budget` profile fields and returns only a
   token.
@@ -116,11 +120,39 @@ catalogue and rejects client-supplied price fields. Cart lines retain the
 server-observed add price; `GET /api/cart` reports `price_changed` if the
 catalogue price later differs. Add and quantity changes recheck the current
 profile diet and allergens and require the restaurant to be open. Dishes with
-empty/unknown allergen data are always refused by cart mutations. Checkout and
-order placement are not implemented in this slice; they must repeat these
-checks inside the order transaction. The schema includes preview, order-item
-snapshot and status-event storage; `(user_id, idempotency_key)` is unique as a
-database-level duplicate-order guard.
+empty/unknown allergen data are always refused by cart mutations. Checkout
+repeats these checks in its order transaction. The schema includes preview,
+order-item snapshot and status-event storage; `(user_id, idempotency_key)` is
+unique as a database-level duplicate-order guard.
+
+## Checkout and browser approval
+
+- `POST /api/orders/preview` snapshots the active cart, current server prices,
+  address and cart version. Its confirmation id expires after ten minutes.
+- `POST /api/orders` requires that confirmation id and an idempotency key.
+  Placement rechecks cart version, dish prices, restaurant availability and
+  profile restrictions; retries with the same key and preview return the
+  original order.
+- If the total exceeds the profile's default budget **or** ₹2,000, the server
+  refuses placement until the user approves that exact total in the first-party
+  browser page at `/checkout/approval?confirmation_id=...`.
+- The URL only identifies the preview; opening or submitting it is not
+  approval. A normal account must sign in on that page with its password.
+  Passwords are not sent through chat or returned by the API. Approval requires
+  a recent password login, a same-origin request and a CSRF token. The session
+  cookie is Secure, HttpOnly and SameSite=Strict. Evaluation-token users cannot
+  create browser sessions and receive `approval_unavailable` for orders that
+  need approval; their orders within both limits still work.
+- Genie must show the preview and wait for an explicit “yes” in a later user
+  turn before calling `place_order`. `src/genie-order-gate.js` enforces that
+  rule in code: the agent records the displayed preview, passes every incoming
+  user turn to `observeUserTurn`, then routes placement through the gate. Edits
+  and declines invalidate the pending preview. The checkout tool descriptions are in
+  `src/mcp-order-tool-descriptions.js`.
+- The order API cannot verify a conversational “yes” received by an outside
+  MCP client. That client must follow the `place_order` tool description and
+  enforce the later-turn confirmation itself. The server enforces the
+  confirmation id, expiry, idempotency and any required browser approval.
 
 ## Dataset validation and assumptions
 

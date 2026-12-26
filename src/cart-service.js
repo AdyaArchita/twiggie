@@ -195,7 +195,7 @@ async function findDish(client, dishId) {
   return dish;
 }
 
-function validateDishForProfile(profile, dish, now) {
+export function validateDishForProfile(profile, dish, now) {
   if (dish.restaurant_city !== profile.city) {
     throw new CartServiceError(
       409,

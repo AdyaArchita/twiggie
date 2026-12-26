@@ -1,9 +1,11 @@
 import { createServer } from "node:http";
+import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { Pool } from "pg";
 import { AuthServiceError, createAuthService } from "./auth-service.js";
 import { CatalogServiceError, createCatalogService } from "./catalog-service.js";
 import { CartServiceError, createCartService } from "./cart-service.js";
+import { OrderServiceError, createOrderService } from "./order-service.js";
 import { getClientIp } from "./client-ip.js";
 import { createRateLimiter } from "./rate-limit.js";
 
@@ -15,7 +17,11 @@ const defaultRateLimits = Object.freeze({
   "/api/eval/token": { limit: 300, windowMs: 60_000 },
   "/api/auth/login": { limit: 10, windowMs: 15 * 60_000 },
   "/api/auth/signup": { limit: 20, windowMs: 60 * 60_000 },
+  "/api/browser/session": { limit: 10, windowMs: 15 * 60_000 },
 });
+
+const browserSessionCookieName = "twiggie_browser_session";
+const browserSessionCookiePath = "/api";
 
 export class DatabaseNotConfiguredError extends Error {}
 
@@ -84,6 +90,84 @@ function sendJson(response, status, body, headers = {}) {
     ...headers,
   });
   response.end(JSON.stringify(body));
+}
+
+function sendText(response, status, body, contentType, headers = {}) {
+  response.writeHead(status, {
+    "cache-control": "no-store",
+    "content-type": contentType,
+    "x-content-type-options": "nosniff",
+    ...headers,
+  });
+  response.end(body);
+}
+
+function getCookie(request, name) {
+  const cookieHeader = request.headers.cookie;
+  if (typeof cookieHeader !== "string") {
+    return null;
+  }
+  for (const part of cookieHeader.split(";")) {
+    const separator = part.indexOf("=");
+    if (separator < 0) {
+      continue;
+    }
+    if (part.slice(0, separator).trim() === name) {
+      return part.slice(separator + 1).trim();
+    }
+  }
+  return null;
+}
+
+function requireSameOrigin(request) {
+  const origin = request.headers.origin;
+  const host = request.headers.host;
+  const forwardedProtocol = request.headers["x-forwarded-proto"];
+  const protocol = typeof forwardedProtocol === "string"
+    ? forwardedProtocol.split(",")[0].trim()
+    : request.socket.encrypted
+      ? "https"
+      : "http";
+  let parsedOrigin;
+  try {
+    parsedOrigin = new URL(origin);
+  } catch {
+    throw new RouteError(403, "cross_origin_request", "A same-origin browser request is required.");
+  }
+  if (
+    !host
+    || !["http:", "https:"].includes(parsedOrigin.protocol)
+    || parsedOrigin.host !== host
+    || parsedOrigin.protocol !== `${protocol}:`
+  ) {
+    throw new RouteError(403, "cross_origin_request", "A same-origin browser request is required.");
+  }
+}
+
+function getBrowserSessionToken(request) {
+  return getCookie(request, browserSessionCookieName);
+}
+
+function sessionCookie(token) {
+  return `${browserSessionCookieName}=${token}; Path=${browserSessionCookiePath}; Max-Age=1800; HttpOnly; Secure; SameSite=Strict`;
+}
+
+function expiredSessionCookie() {
+  return `${browserSessionCookieName}=; Path=${browserSessionCookiePath}; Max-Age=0; HttpOnly; Secure; SameSite=Strict`;
+}
+
+async function requireBrowserSession(request, authService, { requireRecent = false } = {}) {
+  return authService.authenticateBrowserSession(
+    getBrowserSessionToken(request),
+    { requireRecent },
+  );
+}
+
+function requireBrowserCsrf(request, authService, sessionToken) {
+  const csrfToken = request.headers["x-csrf-token"];
+  if (!authService.verifyBrowserCsrfToken(sessionToken, csrfToken)) {
+    throw new RouteError(403, "csrf_failed", "Refresh the approval page and try again.");
+  }
 }
 
 async function readJsonBody(request, maxBytes = 16 * 1024) {
@@ -157,6 +241,7 @@ export function createApiServer({
   authService = null,
   catalogService = null,
   cartService = null,
+  orderService = null,
   trustRenderProxy = process.env.RENDER === "true",
   rateLimits = {},
   now = () => new Date(),
@@ -175,6 +260,7 @@ export function createApiServer({
   let resolvedAuthService = authService;
   let resolvedCatalogService = catalogService;
   let resolvedCartService = cartService;
+  let resolvedOrderService = orderService;
   let authPool;
 
   function resolveAuthService() {
@@ -242,6 +328,21 @@ export function createApiServer({
     return resolvedCartService;
   }
 
+  function resolveOrderService() {
+    if (resolvedOrderService) {
+      return resolvedOrderService;
+    }
+    if (!authPool) {
+      throw new AuthServiceError(
+        503,
+        "orders_not_configured",
+        "Order access is not configured.",
+      );
+    }
+    resolvedOrderService = createOrderService({ pool: authPool, now });
+    return resolvedOrderService;
+  }
+
   async function handleRequest(request, response) {
     try {
       const url = new URL(request.url, "http://localhost");
@@ -271,7 +372,35 @@ export function createApiServer({
         return;
       }
 
+      if (request.method === "GET" && pathname === "/checkout/approval") {
+        const page = await readFile(new URL("../public/checkout-approval.html", import.meta.url));
+        sendText(response, 200, page, "text/html; charset=utf-8", {
+          "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "referrer-policy": "no-referrer",
+        });
+        return;
+      }
+      if (request.method === "GET" && pathname === "/checkout/approval.js") {
+        const script = await readFile(new URL("../public/checkout-approval.js", import.meta.url));
+        sendText(response, 200, script, "text/javascript; charset=utf-8", {
+          "content-security-policy": "default-src 'self'; object-src 'none'; base-uri 'none'",
+          "referrer-policy": "no-referrer",
+        });
+        return;
+      }
+      if (request.method === "GET" && pathname === "/checkout/approval.css") {
+        const style = await readFile(new URL("../public/checkout-approval.css", import.meta.url));
+        sendText(response, 200, style, "text/css; charset=utf-8", {
+          "content-security-policy": "default-src 'self'; object-src 'none'; base-uri 'none'",
+          "referrer-policy": "no-referrer",
+        });
+        return;
+      }
+
       if (request.method === "POST" && rateLimiters.has(pathname)) {
+        if (pathname === "/api/browser/session") {
+          requireSameOrigin(request);
+        }
         const clientIp = getClientIp(request, { trustRenderProxy });
         const limitResult = rateLimiters.get(pathname).check(`${pathname}:${clientIp}`);
         if (!limitResult.allowed) {
@@ -290,9 +419,121 @@ export function createApiServer({
           sendJson(response, 201, await service.signup(body));
         } else if (pathname === "/api/auth/login") {
           sendJson(response, 200, await service.login(body));
+        } else if (pathname === "/api/browser/session") {
+          const session = await service.createBrowserSession(body);
+          sendJson(
+            response,
+            200,
+            { csrf_token: session.csrfToken, expires_at: session.expiresAt },
+            { "set-cookie": sessionCookie(session.sessionToken) },
+          );
         } else {
           sendJson(response, 200, await service.createEvalToken(body));
         }
+        return;
+      }
+
+      if (pathname === "/api/browser/session" && request.method === "GET") {
+        const auth = resolveAuthService();
+        const sessionToken = getBrowserSessionToken(request);
+        await auth.authenticateBrowserSession(sessionToken);
+        sendJson(response, 200, {
+          csrf_token: auth.createBrowserCsrfToken(sessionToken),
+        });
+        return;
+      }
+      if (pathname === "/api/browser/session/logout" && request.method === "POST") {
+        requireSameOrigin(request);
+        const auth = resolveAuthService();
+        const sessionToken = getBrowserSessionToken(request);
+        await auth.authenticateBrowserSession(sessionToken);
+        requireBrowserCsrf(request, auth, sessionToken);
+        await auth.revokeBrowserSession(sessionToken);
+        sendJson(
+          response,
+          200,
+          { logged_out: true },
+          { "set-cookie": expiredSessionCookie() },
+        );
+        return;
+      }
+
+      const browserApprovalMatch =
+        /^\/api\/browser\/checkout-previews\/([^/]+)(?:\/approve)?$/.exec(pathname);
+      if (browserApprovalMatch) {
+        const approve = pathname.endsWith("/approve");
+        const methodAllowed = approve
+          ? request.method === "POST"
+          : request.method === "GET";
+        if (methodAllowed) {
+          if (approve) {
+            requireSameOrigin(request);
+          }
+          const auth = resolveAuthService();
+          const sessionToken = getBrowserSessionToken(request);
+          const userId = await requireBrowserSession(
+            request,
+            auth,
+            { requireRecent: true },
+          );
+          if (approve) {
+            requireBrowserCsrf(request, auth, sessionToken);
+          }
+          let confirmationId;
+          try {
+            confirmationId = decodeURIComponent(browserApprovalMatch[1]);
+          } catch {
+            throw new RouteError(400, "invalid_path", "Confirmation id is invalid.");
+          }
+          const orders = resolveOrderService();
+          if (approve) {
+            sendJson(
+              response,
+              200,
+              await orders.approvePreview(userId, confirmationId),
+            );
+          } else {
+            sendJson(
+              response,
+              200,
+              await orders.getBrowserApprovalPreview(userId, confirmationId),
+            );
+          }
+          return;
+        }
+      }
+
+      if (pathname === "/api/orders/preview" && request.method === "POST") {
+        const auth = resolveAuthService();
+        const userId = auth.authenticate(getBearerToken(request));
+        const body = await readJsonBody(request);
+        if (Object.keys(body).length > 0) {
+          throw new RouteError(400, "invalid_request", "Preview requests do not accept fields.");
+        }
+        sendJson(response, 200, await resolveOrderService().previewOrder(userId));
+        return;
+      }
+      if (pathname === "/api/orders" && request.method === "POST") {
+        const auth = resolveAuthService();
+        const userId = auth.authenticate(getBearerToken(request));
+        sendJson(
+          response,
+          201,
+          await resolveOrderService().placeOrder(userId, await readJsonBody(request)),
+        );
+        return;
+      }
+      const orderMatch = /^\/api\/orders\/([^/]+)$/.exec(pathname);
+      if (orderMatch && request.method === "GET") {
+        const auth = resolveAuthService();
+        const userId = auth.authenticate(getBearerToken(request));
+        let orderId;
+        try {
+          orderId = decodeURIComponent(orderMatch[1]);
+        } catch {
+          throw new RouteError(400, "invalid_path", "Order id is invalid.");
+        }
+        sendJson(response, 200, await resolveOrderService().trackOrder(userId, orderId));
         return;
       }
 
@@ -401,6 +642,7 @@ export function createApiServer({
         || error instanceof AuthServiceError
         || error instanceof CatalogServiceError
         || error instanceof CartServiceError
+        || error instanceof OrderServiceError
       ) {
         sendError(response, error);
         return;
