@@ -53,6 +53,34 @@ test("signup rejects an explicitly null address", async () => {
   });
 });
 
+test("eval token rejects an unknown allergen and lists canonical values", async () => {
+  const authService = createAuthService({
+    pool: { connect: async () => { throw new Error("Database should not be used."); } },
+    tokenSecret: randomBytes(32).toString("base64url"),
+  });
+
+  await withServer({ authService, checkDatabase: async () => {} }, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/eval/token`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        diet: "veg",
+        allergens: ["cashew"],
+        city: "Bengaluru",
+        budget: 500,
+      }),
+    });
+
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), {
+      error: {
+        code: "invalid_request",
+        message: "Allergens must be one or more of: dairy, egg, gluten, peanut, shellfish, soy, tree_nut.",
+      },
+    });
+  });
+});
+
 test("oversized JSON request bodies receive a 413 response", async () => {
   await withServer({
     authService: {

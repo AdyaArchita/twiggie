@@ -42,7 +42,14 @@ test("auth, evaluation tokens and profiles work on twiggie-dev", {
   try {
     const evalProfile = {
       diet: "veg",
-      allergens: ["Peanuts"],
+      allergens: [
+        " nuts ",
+        "Soya",
+        "Wheat",
+        " Eggs ",
+        "groundnut",
+        "shellfish",
+      ],
       city: "Bengaluru",
       budget: 500,
     };
@@ -71,7 +78,7 @@ test("auth, evaluation tokens and profiles work on twiggie-dev", {
     assert.deepEqual(await profileResponse.json(), {
       email: null,
       diet: "veg",
-      allergens: ["peanuts"],
+      allergens: ["egg", "gluten", "peanut", "shellfish", "soy", "tree_nut"],
       city: "Bengaluru",
       default_budget: 500,
       address: null,
@@ -81,23 +88,41 @@ test("auth, evaluation tokens and profiles work on twiggie-dev", {
       method: "PATCH",
       token: evalResult.token,
       body: {
-        allergens: ["gluten", "peanuts"],
+        allergens: [" Gluten ", "PEANUTS", "tree nuts"],
         default_budget: 650,
         address: { line1: "42 Test Road", lat: 12.9, lng: 77.6 },
       },
     });
     assert.equal(profilePatch.status, 200);
     const updatedProfile = await profilePatch.json();
-    assert.deepEqual(updatedProfile.allergens, ["gluten", "peanuts"]);
+    assert.deepEqual(updatedProfile.allergens, ["gluten", "peanut", "tree_nut"]);
     assert.equal(updatedProfile.default_budget, 650);
     assert.equal(updatedProfile.address.line1, "42 Test Road");
+
+    const invalidAllergenPatch = await request("/api/me/profile", {
+      method: "PATCH",
+      token: evalResult.token,
+      body: { allergens: ["cashew"] },
+    });
+    assert.equal(invalidAllergenPatch.status, 400);
+    assert.match(
+      (await invalidAllergenPatch.json()).error.message,
+      /dairy, egg, gluten, peanut, shellfish, soy, tree_nut/,
+    );
 
     const isolatedProfileResponse = await request("/api/me/profile", {
       token: secondEvalResult.token,
     });
     assert.equal(isolatedProfileResponse.status, 200);
     const isolatedProfile = await isolatedProfileResponse.json();
-    assert.deepEqual(isolatedProfile.allergens, ["peanuts"]);
+    assert.deepEqual(isolatedProfile.allergens, [
+      "egg",
+      "gluten",
+      "peanut",
+      "shellfish",
+      "soy",
+      "tree_nut",
+    ]);
     assert.equal(isolatedProfile.default_budget, 500);
     assert.equal(isolatedProfile.address, null);
 
@@ -117,7 +142,7 @@ test("auth, evaluation tokens and profiles work on twiggie-dev", {
       request("/api/me/profile", {
         method: "PATCH",
         token: evalResult.token,
-        body: { allergens: ["mustard"] },
+        body: { allergens: ["Milk", "tree-nuts"] },
       }),
     ]);
     assert.equal(budgetPatch.status, 200);
@@ -127,7 +152,7 @@ test("auth, evaluation tokens and profiles work on twiggie-dev", {
     });
     const concurrentProfile = await concurrentProfileResponse.json();
     assert.equal(concurrentProfile.default_budget, 725);
-    assert.deepEqual(concurrentProfile.allergens, ["mustard"]);
+    assert.deepEqual(concurrentProfile.allergens, ["dairy", "tree_nut"]);
 
     const signupResponse = await request("/api/auth/signup", {
       method: "POST",
@@ -136,7 +161,7 @@ test("auth, evaluation tokens and profiles work on twiggie-dev", {
         password: "correct horse battery staple",
         profile: {
           diet: "jain",
-          allergens: ["tree_nut"],
+          allergens: ["Tree-Nuts"],
           city: "Pune",
           default_budget: 800,
           address: { line1: "9 Sample Street", lat: 18.52, lng: 73.85 },
@@ -147,6 +172,11 @@ test("auth, evaluation tokens and profiles work on twiggie-dev", {
     const signupResult = await signupResponse.json();
     const signupUserId = verifyAccessToken(signupResult.token, secret).userId;
     userIds.add(signupUserId);
+    const signupProfileResponse = await request("/api/me/profile", {
+      token: signupResult.token,
+    });
+    const signupProfile = await signupProfileResponse.json();
+    assert.deepEqual(signupProfile.allergens, ["tree_nut"]);
 
     const loginResponse = await request("/api/auth/login", {
       method: "POST",

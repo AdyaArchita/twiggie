@@ -8,6 +8,35 @@ import {
 } from "./auth-crypto.js";
 
 const allowedDiets = new Set(["veg", "jain", "eggetarian", "nonveg"]);
+const canonicalAllergens = [
+  "dairy",
+  "egg",
+  "gluten",
+  "peanut",
+  "shellfish",
+  "soy",
+  "tree_nut",
+];
+const allergenAliases = new Map([
+  ["dairy", ["dairy"]],
+  ["egg", ["egg"]],
+  ["eggs", ["egg"]],
+  ["gluten", ["gluten"]],
+  ["ground_nut", ["peanut"]],
+  ["ground_nuts", ["peanut"]],
+  ["groundnut", ["peanut"]],
+  ["groundnuts", ["peanut"]],
+  ["milk", ["dairy"]],
+  ["peanut", ["peanut"]],
+  ["peanuts", ["peanut"]],
+  ["shellfish", ["shellfish"]],
+  ["soy", ["soy"]],
+  ["soya", ["soy"]],
+  ["tree_nut", ["tree_nut"]],
+  ["tree_nuts", ["tree_nut"]],
+  ["wheat", ["gluten"]],
+  ["nuts", ["peanut", "tree_nut"]],
+]);
 const canonicalCities = new Map([
   "bengaluru",
   "mumbai",
@@ -73,14 +102,31 @@ function normalizeAllergens(allergens) {
     || allergens.length > 32
     || allergens.some((value) => typeof value !== "string")
   ) {
-    throw invalidRequest("Allergens must be an array of at most 32 names.");
+    throw invalidRequest(
+      `Allergens must be an array of at most 32 values from: ${canonicalAllergens.join(", ")}.`,
+    );
   }
 
-  const normalized = allergens.map((value) => value.trim().toLowerCase());
-  if (normalized.some((value) => value.length === 0 || value.length > 64)) {
-    throw invalidRequest("Each allergen must contain between 1 and 64 characters.");
+  const normalized = new Set();
+  for (const value of allergens) {
+    if (value.length === 0 || value.trim().length === 0 || value.length > 64) {
+      throw invalidRequest(
+        `Allergens must be one or more of: ${canonicalAllergens.join(", ")}.`,
+      );
+    }
+
+    const alias = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
+    const canonical = allergenAliases.get(alias);
+    if (!canonical) {
+      throw invalidRequest(
+        `Allergens must be one or more of: ${canonicalAllergens.join(", ")}.`,
+      );
+    }
+    for (const allergen of canonical) {
+      normalized.add(allergen);
+    }
   }
-  return [...new Set(normalized)].sort();
+  return [...normalized].sort();
 }
 
 function budgetToPaise(value, fieldName) {
