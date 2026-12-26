@@ -30,3 +30,20 @@ npm ci
 npm test
 npm start
 ```
+
+## Commerce database foundation
+
+The catalog migration and seed scripts use the `twiggie_commerce` schema and
+accept `DATABASE_URL` only when `NEON_BRANCH_NAME=twiggie-dev`. They do not load
+connection strings from files or print them. Run them only with the development
+branch connection:
+
+```sh
+npm run db:migrate
+npm run db:seed
+npm test
+```
+
+The seed source is `data/restaurants.json` and `data/dishes.json`. Seeding is
+transactional and repeatable; it upserts the provided dataset IDs and verifies
+the expected 120 restaurants and 3,000 dishes.
