@@ -556,6 +556,12 @@ export function createAuthService({
 
     async createEvalToken(input) {
       const profile = normalizeProfile(input, { budgetField: "budget" });
+      if (!profile.address) {
+        profile.address = normalizeAddress({
+          line1: "Synthetic test address (evaluation only)",
+          city: profile.city,
+        }, profile.city);
+      }
       const userId = await withTransaction(pool, async (client) => {
         const result = await client.query(
           `INSERT INTO twiggie_commerce.users (email, password_hash, is_eval_user)

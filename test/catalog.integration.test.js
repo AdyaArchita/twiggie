@@ -86,11 +86,12 @@ test("catalog migrations and seeding are repeatable on twiggie-dev", {
       pool,
       now: fixedNow,
     });
+    const orderService = createOrderService({ pool, now: fixedNow });
     server = createApiServer({
       authService,
       catalogService,
       cartService: createCartService({ pool, now: fixedNow }),
-      orderService: createOrderService({ pool, now: fixedNow }),
+      orderService,
       checkDatabase: async () => {},
       trustRenderProxy: false,
       now: fixedNow,
@@ -302,21 +303,28 @@ test("catalog migrations and seeding are repeatable on twiggie-dev", {
       });
     }
 
-    async function createMcpEvalClient({ budget, allergens = ["peanut"] }) {
+    async function createMcpEvalClient({
+      budget,
+      allergens = ["peanut"],
+      includeAddress = true,
+    }) {
+      const profile = {
+        diet: "veg",
+        allergens,
+        city: "Bengaluru",
+        budget,
+      };
+      if (includeAddress) {
+        profile.address = {
+          line1: "42 MCP Test Road",
+          lat: targetRestaurant.lat,
+          lng: targetRestaurant.lng,
+        };
+      }
       const response = await fetch(`${baseUrl}/api/eval/token`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          diet: "veg",
-          allergens,
-          city: "Bengaluru",
-          budget,
-          address: {
-            line1: "42 MCP Test Road",
-            lat: targetRestaurant.lat,
-            lng: targetRestaurant.lng,
-          },
-        }),
+        body: JSON.stringify(profile),
       });
       assert.equal(response.status, 200);
       const { token: accessToken } = await response.json();
@@ -348,9 +356,18 @@ test("catalog migrations and seeding are repeatable on twiggie-dev", {
       && !dish.allergens.includes("peanut")
     ));
     assert.ok(mcpSafeDish);
-    const mcpFlow = await createMcpEvalClient({ budget: 5000 });
+    const mcpFlow = await createMcpEvalClient({
+      budget: 5000,
+      includeAddress: false,
+    });
     let mcpOrderId;
     try {
+      const evalProfile = await authService.getProfile(mcpFlow.userId);
+      assert.ok(evalProfile.address);
+      assert.equal(evalProfile.address.line1, "Synthetic test address (evaluation only)");
+      assert.equal(evalProfile.address.city, "Bengaluru");
+      assert.equal(evalProfile.address.lat, null);
+      assert.equal(evalProfile.address.lng, null);
       const tools = await mcpFlow.client.listTools();
       assert.deepEqual(tools.tools.map((tool) => tool.name), [
         "search_restaurants",
@@ -374,7 +391,6 @@ test("catalog migrations and seeding are repeatable on twiggie-dev", {
           cuisine: targetRestaurant.cuisine,
           veg: "veg",
           max_price: 500,
-          max_eta_minutes: 1440,
           open_now: true,
           limit: 100,
         },
@@ -470,6 +486,28 @@ test("catalog migrations and seeding are repeatable on twiggie-dev", {
     } finally {
       await mcpFlow.client.close();
     }
+
+    const normalAccountWithoutAddress = await authService.signup({
+      email: `no-address-${randomBytes(10).toString("hex")}@example.test`,
+      password: `Twiggy-${randomBytes(32).toString("base64url")}-test`,
+      profile: {
+        diet: "veg",
+        allergens: ["peanut"],
+        city: "Bengaluru",
+        default_budget: 5000,
+        address: { line1: "42 Normal User Road" },
+      },
+    });
+    const addresslessNormalUserId = verifyAccessToken(
+      normalAccountWithoutAddress.token,
+      tokenSecret,
+    ).userId;
+    userIds.add(addresslessNormalUserId);
+    await authService.updateProfile(addresslessNormalUserId, { address: null });
+    await assert.rejects(
+      orderService.previewOrder(addresslessNormalUserId),
+      (error) => error.code === "address_required",
+    );
 
     const highValueDish = catalog.dishes.find((dish) => (
       dish.restaurant_id === targetRestaurant.id

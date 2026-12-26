@@ -75,14 +75,19 @@ test("auth, evaluation tokens and profiles work on twiggie-dev", {
 
     const profileResponse = await request("/api/me/profile", { token: evalResult.token });
     assert.equal(profileResponse.status, 200);
-    assert.deepEqual(await profileResponse.json(), {
+    const evalUserProfile = await profileResponse.json();
+    const { address: syntheticAddress, ...profileWithoutAddress } = evalUserProfile;
+    assert.deepEqual(profileWithoutAddress, {
       email: null,
       diet: "veg",
       allergens: ["egg", "gluten", "peanut", "shellfish", "soy", "tree_nut"],
       city: "Bengaluru",
       default_budget: 500,
-      address: null,
     });
+    assert.equal(syntheticAddress.line1, "Synthetic test address (evaluation only)");
+    assert.equal(syntheticAddress.city, "Bengaluru");
+    assert.equal(syntheticAddress.lat, null);
+    assert.equal(syntheticAddress.lng, null);
 
     const profilePatch = await request("/api/me/profile", {
       method: "PATCH",
@@ -124,7 +129,10 @@ test("auth, evaluation tokens and profiles work on twiggie-dev", {
       "tree_nut",
     ]);
     assert.equal(isolatedProfile.default_budget, 500);
-    assert.equal(isolatedProfile.address, null);
+    assert.equal(isolatedProfile.address.line1, "Synthetic test address (evaluation only)");
+    assert.equal(isolatedProfile.address.city, "Bengaluru");
+    assert.equal(isolatedProfile.address.lat, null);
+    assert.equal(isolatedProfile.address.lng, null);
 
     const staleAddressUpdate = await request("/api/me/profile", {
       method: "PATCH",

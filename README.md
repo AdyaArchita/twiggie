@@ -186,8 +186,10 @@ To get a test bearer token, send the required profile to
 
 The endpoint returns `{"token":"..."}`; use that value only in the MCP
 client's authorization header. A delivery address is also needed to preview
-and place an order, so supply an `address` when creating a test user if the
-client is exercising checkout. In MCP Inspector, connect to the service's
+and place an order. If omitted, eval-token creation adds the clearly labelled
+`Synthetic test address (evaluation only)` in the requested city; it is not a
+real delivery location. A supplied address is retained. Normal signups still
+require an address. In MCP Inspector, connect to the service's
 `/mcp` URL and configure the bearer authorization header. For outside MCP
 clients, `place_order`'s description explains that the client must enforce a
 later-turn “yes”; the server cannot observe chat turns.
