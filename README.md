@@ -94,5 +94,23 @@ uses the authenticated profile city; ETA filters require delivery-address
 coordinates. Search and menu results omit restaurant descriptions, which
 contain untrusted dataset text. Prices come from the server-side catalogue in
 paise. Opening status uses `Asia/Kolkata`; ETA is an estimate based on
-straight-line distance at an assumed 20 km/h, as detailed in
-[`data/README.md`](./data/README.md).
+straight-line distance at an assumed 20 km/h.
+
+## Dataset validation and assumptions
+
+The supplied dataset README describes spice levels as 1 to 5, but the dish
+data contains 430 dishes with `spice_level: 0`. Catalog validation accepts the
+observed integer range 0 to 5, where 0 represents non-spicy food.
+
+The dataset does not define whether an empty allergen list means allergen-free
+or unspecified. The API conservatively treats it as unspecified and excludes
+those dishes when the user's profile has allergen restrictions. Profile diet
+and allergens remain enforced even when a request supplies explicit search
+filters; an explicit `max_price` can override the default budget, but cannot
+override allergen exclusion.
+
+The dataset does not specify an opening-hours timezone; the API interprets
+hours in `Asia/Kolkata` and supports intervals that cross midnight. The brief
+defines ETA as prep time plus distance-based travel time but does not specify a
+travel model; the API uses straight-line distance at an assumed 20 km/h,
+without road routing or traffic.

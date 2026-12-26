@@ -67,7 +67,7 @@ test("catalog migrations and seeding are repeatable on twiggie-dev", {
       diet: "veg",
       allergens: ["peanut"],
       city: "Bengaluru",
-      budget: 500,
+      budget: 0,
       address: {
         line1: "42 Test Road",
         lat: targetRestaurant.lat,
@@ -87,6 +87,15 @@ test("catalog migrations and seeding are repeatable on twiggie-dev", {
     search.searchParams.set("max_eta_minutes", "1440");
     search.searchParams.set("open_now", "true");
     search.searchParams.set("limit", "1");
+
+    const defaultBudgetSearch = new URL(search);
+    defaultBudgetSearch.searchParams.delete("max_price");
+    const defaultBudgetResponse = await fetch(defaultBudgetSearch, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(defaultBudgetResponse.status, 200);
+    assert.equal((await defaultBudgetResponse.json()).total, 0);
+
     const searchResponse = await fetch(search, {
       headers: { authorization: `Bearer ${token}` },
     });
@@ -111,7 +120,7 @@ test("catalog migrations and seeding are repeatable on twiggie-dev", {
     }
 
     const menuResponse = await fetch(
-      `${baseUrl}/api/restaurants/${targetRestaurant.id}/menu?limit=25`,
+      `${baseUrl}/api/restaurants/${targetRestaurant.id}/menu?max_price=500&limit=25`,
       { headers: { authorization: `Bearer ${token}` } },
     );
     assert.equal(menuResponse.status, 200);

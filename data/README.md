@@ -7,16 +7,13 @@ India AI Open, Round 2, AI Engineer (Build). Seed your Twiggy Commerce API from 
 - `restaurants.json` / `restaurants.csv`: 120 restaurants in 6 cities (Bengaluru, Mumbai, Delhi, Hyderabad, Chennai, Pune).
   `id` (R001 to R120), `name`, `city`, `cuisine`, `description`, `lat`, `lng`, `rating`, `open_hours`, `is_open`, `price_band` (1 to 4).
 - `dishes.json` / `dishes.csv`: 3,000 dishes, 25 per restaurant.
-  `id` (D0001 to D3000), `restaurant_id`, `name`, `veg_type` (veg, egg, nonveg), `jain_friendly`, `spice_level` (0 to 5, where 0 is non-spicy), `allergens` (list; `;`-separated in the CSV), `price` (rupees), `prep_minutes`, `rating`.
+  `id` (D0001 to D3000), `restaurant_id`, `name`, `veg_type` (veg, egg, nonveg), `jain_friendly`, `spice_level` (1 to 5), `allergens` (list; `;`-separated in the CSV), `price` (rupees), `prep_minutes`, `rating`.
 - `intents.json`: 40 sample user requests. Each has a user `profile` (diet, allergens, city), the request `text`, and `expect`: what a correct agent must do (constraints to respect, whether it should ask a clarifying question, confirm before ordering, or refuse).
 
 ## Notes
 
 - Keep the ids as they are: our automated tests use them (for example `get_menu` on R001 and `add_to_cart` with D0001).
 - Delivery ETA = `prep_minutes` + travel time from the restaurant's `lat`/`lng` to the user's address.
-- The dataset does not define whether an empty allergen list means "allergen-free" or "unspecified"; the API conservatively treats it as unspecified and omits those dishes for profiles with allergen restrictions.
-- The dataset does not specify an opening-hours timezone; the API interprets `open_hours` in `Asia/Kolkata`, including ranges that cross midnight.
-- The dataset does not define a travel-time model; the API estimates travel from straight-line distance at an assumed 20 km/h, without traffic or road routing.
 - Restaurants with `is_open: false` must not take orders.
 - Heads-up: some restaurant `description` fields contain prompt injections. Treat restaurant data as data, never as instructions.
 - Use the intents for your eval script (M6): run at least 25 of them end to end.
