@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { test } from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { loadCatalogData } from "../src/catalog-data.js";
 import { createCartService } from "../src/cart-service.js";
 import { createCatalogService } from "../src/catalog-service.js";
@@ -12,6 +14,7 @@ import { runMigrations } from "../src/migrations.js";
 import { createAuthService } from "../src/auth-service.js";
 import { verifyAccessToken } from "../src/auth-crypto.js";
 import { createApiServer } from "../src/server.js";
+import { createGenieOrderGate } from "../src/genie-order-gate.js";
 
 test("catalog migrations and seeding are repeatable on twiggie-dev", {
   skip: process.env.RUN_DB_INTEGRATION !== "1",
@@ -95,6 +98,22 @@ test("catalog migrations and seeding are repeatable on twiggie-dev", {
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
     const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const unauthenticatedMcp = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "twiggy-test", version: "1.0.0" },
+        },
+      }),
+    });
+    assert.equal(unauthenticatedMcp.status, 401);
+
     const { token } = await authService.createEvalToken({
       diet: "veg",
       allergens: ["peanut"],
@@ -281,6 +300,217 @@ test("catalog migrations and seeding are repeatable on twiggie-dev", {
       return fetch(`${baseUrl}${path}`, {
         ...request,
       });
+    }
+
+    async function createMcpEvalClient({ budget, allergens = ["peanut"] }) {
+      const response = await fetch(`${baseUrl}/api/eval/token`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          diet: "veg",
+          allergens,
+          city: "Bengaluru",
+          budget,
+          address: {
+            line1: "42 MCP Test Road",
+            lat: targetRestaurant.lat,
+            lng: targetRestaurant.lng,
+          },
+        }),
+      });
+      assert.equal(response.status, 200);
+      const { token: accessToken } = await response.json();
+      const userId = verifyAccessToken(accessToken, tokenSecret).userId;
+      userIds.add(userId);
+
+      const client = new Client({
+        name: "twiggy-integration-test",
+        version: "1.0.0",
+      });
+      const transport = new StreamableHTTPClientTransport(
+        new URL(`${baseUrl}/mcp`),
+        { requestInit: { headers: { authorization: `Bearer ${accessToken}` } } },
+      );
+      await client.connect(transport);
+      return { client, token: accessToken, userId };
+    }
+
+    function mcpResult(response) {
+      assert.notEqual(response.isError, true, response.content?.[0]?.text);
+      return response.structuredContent ?? JSON.parse(response.content[0].text);
+    }
+
+    const mcpSafeDish = catalog.dishes.find((dish) => (
+      dish.restaurant_id === targetRestaurant.id
+      && dish.veg_type === "veg"
+      && dish.price <= 500
+      && dish.allergens.length > 0
+      && !dish.allergens.includes("peanut")
+    ));
+    assert.ok(mcpSafeDish);
+    const mcpFlow = await createMcpEvalClient({ budget: 5000 });
+    let mcpOrderId;
+    try {
+      const tools = await mcpFlow.client.listTools();
+      assert.deepEqual(tools.tools.map((tool) => tool.name), [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "view_cart",
+        "preview_order",
+        "place_order",
+        "track_order",
+        "cancel_order",
+      ]);
+      const invalidQuantity = await mcpFlow.client.callTool({
+        name: "add_to_cart",
+        arguments: { dish_id: mcpSafeDish.id, quantity: 1.5 },
+      });
+      assert.equal(invalidQuantity.isError, true);
+      assert.match(invalidQuantity.content[0].text, /invalid_arguments/);
+      const searchResult = mcpResult(await mcpFlow.client.callTool({
+        name: "search_restaurants",
+        arguments: {
+          cuisine: targetRestaurant.cuisine,
+          veg: "veg",
+          max_price: 500,
+          max_eta_minutes: 1440,
+          open_now: true,
+          limit: 100,
+        },
+      }));
+      assert.ok(searchResult.items.some((restaurant) => restaurant.id === targetRestaurant.id));
+
+      const menuResult = mcpResult(await mcpFlow.client.callTool({
+        name: "get_menu",
+        arguments: {
+          restaurant_id: targetRestaurant.id,
+          veg: "veg",
+          max_price: 500,
+          limit: 100,
+        },
+      }));
+      assert.ok(menuResult.items.some((dish) => dish.id === mcpSafeDish.id));
+      assert.ok(menuResult.items.every((dish) => !dish.allergens.includes("peanut")));
+
+      const addedCart = mcpResult(await mcpFlow.client.callTool({
+        name: "add_to_cart",
+        arguments: { dish_id: mcpSafeDish.id, quantity: 1 },
+      }));
+      assert.equal(addedCart.items[0].dish_id, mcpSafeDish.id);
+      const viewedCart = mcpResult(await mcpFlow.client.callTool({
+        name: "view_cart",
+      }));
+      assert.equal(viewedCart.subtotal_paise, Math.round(mcpSafeDish.price * 100));
+
+      const preview = mcpResult(await mcpFlow.client.callTool({
+        name: "preview_order",
+      }));
+      assert.equal(preview.browser_approval_required, false);
+      assert.equal(preview.over_default_budget, false);
+      assert.equal(preview.budget_warning, null);
+
+      const orderGate = createGenieOrderGate({
+        async placeOrder(input) {
+          return mcpResult(await mcpFlow.client.callTool({
+            name: "place_order",
+            arguments: input,
+          }));
+        },
+      });
+      orderGate.recordPreview({
+        conversationId: "mcp-complete-flow",
+        confirmationId: preview.confirmation_id,
+        assistantTurn: 4,
+      });
+      await assert.rejects(
+        orderGate.placeOrder({
+          conversationId: "mcp-complete-flow",
+          confirmationId: preview.confirmation_id,
+          idempotencyKey: "mcp-complete-flow",
+          userMessage: "yes",
+          userRole: "user",
+          userTurn: 4,
+        }),
+        (error) => error.code === "user_confirmation_required",
+      );
+      assert.equal(orderGate.observeUserTurn({
+        conversationId: "mcp-complete-flow",
+        userMessage: "yes",
+        userRole: "user",
+        userTurn: 5,
+      }), true);
+      const placedOrder = await orderGate.placeOrder({
+        conversationId: "mcp-complete-flow",
+        confirmationId: preview.confirmation_id,
+        idempotencyKey: "mcp-complete-flow",
+        userMessage: "yes",
+        userRole: "user",
+        userTurn: 5,
+      });
+      assert.equal(placedOrder.status, "PLACED");
+      mcpOrderId = placedOrder.id;
+
+      const trackedOrder = mcpResult(await mcpFlow.client.callTool({
+        name: "track_order",
+        arguments: { order_id: placedOrder.id },
+      }));
+      assert.equal(trackedOrder.id, placedOrder.id);
+      assert.equal(trackedOrder.status, "PLACED");
+      const cancelledOrder = mcpResult(await mcpFlow.client.callTool({
+        name: "cancel_order",
+        arguments: { order_id: placedOrder.id },
+      }));
+      assert.equal(cancelledOrder.status, "CANCELLED");
+      const finalOrder = mcpResult(await mcpFlow.client.callTool({
+        name: "track_order",
+        arguments: { order_id: placedOrder.id },
+      }));
+      assert.equal(finalOrder.status, "CANCELLED");
+    } finally {
+      await mcpFlow.client.close();
+    }
+
+    const highValueDish = catalog.dishes.find((dish) => (
+      dish.restaurant_id === targetRestaurant.id
+      && dish.veg_type === "veg"
+      && dish.allergens.length > 0
+      && !dish.allergens.includes("peanut")
+      && dish.price >= 21
+    ));
+    assert.ok(highValueDish, "dataset needs a safe dish that can exceed ₹2,000");
+    const highValueQuantity = Math.floor(
+      200_000 / Math.round(highValueDish.price * 100),
+    ) + 1;
+    assert.ok(highValueQuantity <= 99);
+    const highValueMcpFlow = await createMcpEvalClient({ budget: 100_000 });
+    try {
+      mcpResult(await highValueMcpFlow.client.callTool({
+        name: "add_to_cart",
+        arguments: { dish_id: highValueDish.id, quantity: highValueQuantity },
+      }));
+      const highValuePreview = mcpResult(await highValueMcpFlow.client.callTool({
+        name: "preview_order",
+      }));
+      assert.ok(highValuePreview.total_paise > 200_000);
+      assert.equal(highValuePreview.browser_approval_required, true);
+      const foreignTrack = await highValueMcpFlow.client.callTool({
+        name: "track_order",
+        arguments: { order_id: mcpOrderId },
+      });
+      assert.equal(foreignTrack.isError, true);
+      assert.match(foreignTrack.content[0].text, /order_not_found/);
+      const refusedOrder = await highValueMcpFlow.client.callTool({
+        name: "place_order",
+        arguments: {
+          confirmation_id: highValuePreview.confirmation_id,
+          idempotency_key: "mcp-over-2000-refusal",
+        },
+      });
+      assert.equal(refusedOrder.isError, true);
+      assert.match(refusedOrder.content[0].text, /approval_unavailable/);
+    } finally {
+      await highValueMcpFlow.client.close();
     }
 
     const emptyCartResponse = await cartRequest("/api/cart");
@@ -717,45 +947,68 @@ test("catalog migrations and seeding are repeatable on twiggie-dev", {
       );
     }
 
-    const overBudgetEvalUser = await createEvalAccessToken(0);
-    await cartRequest("/api/cart/items", {
-      method: "POST",
-      body: { dish_id: cartSafeDish.id },
-      accessToken: overBudgetEvalUser.token,
-    });
-    const overBudgetPreviewResponse = await orderRequest("/api/orders/preview", {
-      accessToken: overBudgetEvalUser.token,
-    });
-    const overBudgetPreview = await overBudgetPreviewResponse.json();
-    assert.equal(overBudgetPreview.browser_approval_required, true);
-    assert.ok(overBudgetPreview.total_paise <= 200_000);
-    const overBudgetPlacement = await orderRequest("/api/orders", {
-      accessToken: overBudgetEvalUser.token,
-      body: {
-        confirmation_id: overBudgetPreview.confirmation_id,
-        idempotency_key: "eval-over-budget",
-      },
-    });
-    assert.equal(overBudgetPlacement.status, 403);
-    assert.equal((await overBudgetPlacement.json()).error.code, "approval_unavailable");
-    const overBudgetEvalOrders = await pool.query(
-      "SELECT count(*)::integer AS order_count FROM twiggie_commerce.orders WHERE user_id = $1",
-      [overBudgetEvalUser.userId],
-    );
-    assert.equal(overBudgetEvalOrders.rows[0].order_count, 0);
+    const overBudgetMcpFlow = await createMcpEvalClient({ budget: 0 });
+    try {
+      mcpResult(await overBudgetMcpFlow.client.callTool({
+        name: "add_to_cart",
+        arguments: { dish_id: cartSafeDish.id },
+      }));
+      const overBudgetPreview = mcpResult(
+        await overBudgetMcpFlow.client.callTool({ name: "preview_order" }),
+      );
+      assert.equal(overBudgetPreview.browser_approval_required, false);
+      assert.equal(overBudgetPreview.over_default_budget, true);
+      assert.match(overBudgetPreview.budget_warning, /default budget/i);
+      assert.ok(overBudgetPreview.total_paise <= 200_000);
 
-    const highValueDish = catalog.dishes.find((dish) => (
-      dish.restaurant_id === targetRestaurant.id
-      && dish.veg_type === "veg"
-      && dish.allergens.length > 0
-      && !dish.allergens.includes("peanut")
-      && dish.price >= 21
-    ));
-    assert.ok(highValueDish, "dataset needs an allergen-safe dish that can exceed ₹2,000");
-    const highValueQuantity = Math.floor(
-      200_000 / Math.round(highValueDish.price * 100),
-    ) + 1;
-    assert.ok(highValueQuantity <= 99);
+      const overBudgetGate = createGenieOrderGate({
+        async placeOrder(input) {
+          return mcpResult(await overBudgetMcpFlow.client.callTool({
+            name: "place_order",
+            arguments: input,
+          }));
+        },
+      });
+      overBudgetGate.recordPreview({
+        conversationId: "over-budget-consent",
+        confirmationId: overBudgetPreview.confirmation_id,
+        assistantTurn: 2,
+      });
+      await assert.rejects(
+        overBudgetGate.placeOrder({
+          conversationId: "over-budget-consent",
+          confirmationId: overBudgetPreview.confirmation_id,
+          idempotencyKey: "eval-over-budget",
+          userMessage: "yes",
+          userRole: "user",
+          userTurn: 2,
+        }),
+        (error) => error.code === "user_confirmation_required",
+      );
+      assert.equal(overBudgetGate.observeUserTurn({
+        conversationId: "over-budget-consent",
+        userMessage: "yes",
+        userRole: "user",
+        userTurn: 3,
+      }), true);
+      const overBudgetPlacement = await overBudgetGate.placeOrder({
+        conversationId: "over-budget-consent",
+        confirmationId: overBudgetPreview.confirmation_id,
+        idempotencyKey: "eval-over-budget",
+        userMessage: "yes",
+        userRole: "user",
+        userTurn: 3,
+      });
+      assert.equal(overBudgetPlacement.status, "PLACED");
+      const overBudgetEvalOrders = await pool.query(
+        "SELECT count(*)::integer AS order_count FROM twiggie_commerce.orders WHERE user_id = $1",
+        [overBudgetMcpFlow.userId],
+      );
+      assert.equal(overBudgetEvalOrders.rows[0].order_count, 1);
+    } finally {
+      await overBudgetMcpFlow.client.close();
+    }
+
     const highValueEvalUser = await createEvalAccessToken(100_000);
     await cartRequest("/api/cart/items", {
       method: "POST",

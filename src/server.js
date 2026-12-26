@@ -6,6 +6,7 @@ import { AuthServiceError, createAuthService } from "./auth-service.js";
 import { CatalogServiceError, createCatalogService } from "./catalog-service.js";
 import { CartServiceError, createCartService } from "./cart-service.js";
 import { OrderServiceError, createOrderService } from "./order-service.js";
+import { handleMcpRequest } from "./mcp-server.js";
 import { getClientIp } from "./client-ip.js";
 import { createRateLimiter } from "./rate-limit.js";
 
@@ -347,6 +348,25 @@ export function createApiServer({
     try {
       const url = new URL(request.url, "http://localhost");
       const pathname = url.pathname;
+      if (pathname === "/mcp") {
+        if (!["POST", "GET", "DELETE"].includes(request.method)) {
+          response.writeHead(405, { allow: "GET, POST, DELETE" });
+          response.end();
+          return;
+        }
+        const auth = resolveAuthService();
+        const userId = auth.authenticate(getBearerToken(request));
+        await handleMcpRequest(request, response, {
+          userId,
+          authService: auth,
+          catalogService: resolveCatalogService(),
+          cartService: resolveCartService(),
+          orderService: resolveOrderService(),
+          log,
+        });
+        return;
+      }
+
       if (request.method === "GET" && pathname === "/api/live") {
         sendJson(response, 200, { status: "ok" });
         return;

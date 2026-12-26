@@ -45,8 +45,8 @@ function requireIdentifier(value, field, pattern = null) {
   return value.trim();
 }
 
-function needsBrowserApproval(totalPaise, budgetPaise) {
-  return totalPaise > budgetPaise || totalPaise > browserApprovalThresholdPaise;
+function needsBrowserApproval(totalPaise) {
+  return totalPaise > browserApprovalThresholdPaise;
 }
 
 function validatePreviewProfile(profile, preview) {
@@ -362,13 +362,18 @@ function previewResponse(preview, items) {
     "default budget",
   );
   const totalPaise = asSafeInteger(preview.total_paise, "order total");
-  const approvalRequired = needsBrowserApproval(totalPaise, defaultBudgetPaise);
+  const overDefaultBudget = totalPaise > defaultBudgetPaise;
+  const approvalRequired = needsBrowserApproval(totalPaise);
   return {
     confirmation_id: preview.id,
     expires_at: new Date(preview.expires_at).toISOString(),
     browser_approval_required: approvalRequired,
     browser_approval_url: approvalRequired
       ? `/checkout/approval?confirmation_id=${encodeURIComponent(preview.id)}`
+      : null,
+    over_default_budget: overDefaultBudget,
+    budget_warning: overDefaultBudget
+      ? "This order exceeds your default budget. Review the total and confirm in a later turn before ordering."
       : null,
     restaurant: {
       id: preview.restaurant_id,
@@ -505,10 +510,7 @@ export function createOrderService({ pool, now = () => new Date() }) {
           currentTime,
         });
         validatePreviewProfile(profile, preview);
-        if (!needsBrowserApproval(
-          asSafeInteger(preview.total_paise, "order total"),
-          profile.defaultBudgetPaise,
-        )) {
+        if (!needsBrowserApproval(asSafeInteger(preview.total_paise, "order total"))) {
           throw new OrderServiceError(
             409,
             "browser_approval_not_required",
@@ -540,10 +542,7 @@ export function createOrderService({ pool, now = () => new Date() }) {
           preview,
           { lock: true, currentTime },
         );
-        if (!needsBrowserApproval(
-          validated.subtotalPaise,
-          profile.defaultBudgetPaise,
-        )) {
+        if (!needsBrowserApproval(validated.subtotalPaise)) {
           throw new OrderServiceError(
             409,
             "browser_approval_not_required",
@@ -620,10 +619,7 @@ export function createOrderService({ pool, now = () => new Date() }) {
           preview,
           { lock: true, currentTime },
         );
-        const browserApprovalRequired = needsBrowserApproval(
-          validated.subtotalPaise,
-          profile.defaultBudgetPaise,
-        );
+        const browserApprovalRequired = needsBrowserApproval(validated.subtotalPaise);
         if (browserApprovalRequired) {
           const approvedAt = preview.budget_approved_at
             ? new Date(preview.budget_approved_at).getTime()
@@ -731,6 +727,48 @@ export function createOrderService({ pool, now = () => new Date() }) {
         (client) => readOrder(client, userId, orderId),
         { readOnly: true },
       );
+    },
+
+    async cancelOrder(userId, orderIdInput) {
+      const orderId = requireIdentifier(orderIdInput, "order_id", uuidPattern);
+      return withTransaction(pool, async (client) => {
+        const result = await client.query(
+          `SELECT status
+           FROM twiggie_commerce.orders
+           WHERE id = $1 AND user_id = $2
+           FOR UPDATE`,
+          [orderId, userId],
+        );
+        const order = result.rows[0];
+        if (!order) {
+          throw new OrderServiceError(404, "order_not_found", "Order was not found.");
+        }
+        if (order.status === "CANCELLED") {
+          return readOrder(client, userId, orderId);
+        }
+        if (order.status !== "PLACED") {
+          throw new OrderServiceError(
+            409,
+            "order_not_cancellable",
+            "An order can only be cancelled before preparation begins.",
+          );
+        }
+
+        const currentTime = toDate(now());
+        await client.query(
+          `UPDATE twiggie_commerce.orders
+           SET status = 'CANCELLED', updated_at = $3
+           WHERE id = $1 AND user_id = $2`,
+          [orderId, userId, currentTime],
+        );
+        await client.query(
+          `INSERT INTO twiggie_commerce.order_status_events
+            (order_id, previous_status, next_status, actor)
+           VALUES ($1, 'PLACED', 'CANCELLED', 'USER')`,
+          [orderId],
+        );
+        return readOrder(client, userId, orderId);
+      });
     },
   };
 }

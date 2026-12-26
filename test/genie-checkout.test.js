@@ -103,12 +103,25 @@ test("Genie calls place_order only after an explicit yes in a later turn", async
 test("MCP checkout descriptions require later-turn consent and disclose server limits", () => {
   assert.match(mcpOrderToolDescriptions.place_order, /later turn/i);
   assert.match(mcpOrderToolDescriptions.place_order, /cannot verify/i);
+  assert.match(mcpOrderToolDescriptions.preview_order, /default budget/i);
+  assert.match(mcpOrderToolDescriptions.preview_order, /₹2,000/i);
+  assert.match(mcpOrderToolDescriptions.place_order, /above ₹2,000/i);
   assert.deepEqual(mcpOrderTools.map((tool) => tool.name), [
+    "search_restaurants",
+    "get_menu",
+    "add_to_cart",
+    "view_cart",
     "preview_order",
     "place_order",
+    "track_order",
+    "cancel_order",
   ]);
-  assert.deepEqual(mcpOrderTools[1].inputSchema.required, [
+  assert.deepEqual(mcpOrderTools[5].inputSchema.required, [
     "confirmation_id",
     "idempotency_key",
   ]);
+  for (const tool of mcpOrderTools) {
+    assert.equal(tool.inputSchema.type, "object");
+    assert.equal(tool.outputSchema.type, "object");
+  }
 });

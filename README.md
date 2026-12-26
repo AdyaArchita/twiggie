@@ -3,8 +3,9 @@
 This repository currently contains the health-check service, catalog migration
 and seed foundation, auth/profile API, catalog search/menu API, single-
 restaurant cart API, and checkout API. The MCP server and LLM-backed Genie
-application are not implemented yet; the checkout consent gate and MCP
-description strings are provided for their integration.
+application are at different stages: the authenticated Streamable HTTP MCP
+server is implemented at `/mcp`; the LLM-backed Genie web application is not.
+Genie's later-turn checkout consent gate is implemented for integration.
 
 ## Health endpoint
 
@@ -128,21 +129,26 @@ unique as a database-level duplicate-order guard.
 ## Checkout and browser approval
 
 - `POST /api/orders/preview` snapshots the active cart, current server prices,
-  address and cart version. Its confirmation id expires after ten minutes.
+  address and cart version. Its confirmation id expires after ten minutes. If
+  the total exceeds the default budget but is at or below ₹2,000, the preview
+  includes `over_default_budget: true` and a `budget_warning`; the client must
+  show it and wait for a later explicit “yes” before placing the order.
 - `POST /api/orders` requires that confirmation id and an idempotency key.
   Placement rechecks cart version, dish prices, restaurant availability and
   profile restrictions; retries with the same key and preview return the
   original order.
-- If the total exceeds the profile's default budget **or** ₹2,000, the server
-  refuses placement until the user approves that exact total in the first-party
-  browser page at `/checkout/approval?confirmation_id=...`.
+- If the total is above ₹2,000, the server refuses placement until the user
+  approves that exact total in the first-party browser page at
+  `/checkout/approval?confirmation_id=...`, regardless of the profile budget.
 - The URL only identifies the preview; opening or submitting it is not
   approval. A normal account must sign in on that page with its password.
   Passwords are not sent through chat or returned by the API. Approval requires
   a recent password login, a same-origin request and a CSRF token. The session
   cookie is Secure, HttpOnly and SameSite=Strict. Evaluation-token users cannot
-  create browser sessions and receive `approval_unavailable` for orders that
-  need approval; their orders within both limits still work.
+  create browser sessions and receive `approval_unavailable` for orders above
+  ₹2,000; orders at or below that threshold still work after the client enforces
+  later-turn consent, including when the preview warns that the total exceeds
+  the default budget.
 - Genie must show the preview and wait for an explicit “yes” in a later user
   turn before calling `place_order`. `src/genie-order-gate.js` enforces that
   rule in code: the agent records the displayed preview, passes every incoming
@@ -153,6 +159,38 @@ unique as a database-level duplicate-order guard.
   MCP client. That client must follow the `place_order` tool description and
   enforce the later-turn confirmation itself. The server enforces the
   confirmation id, expiry, idempotency and any required browser approval.
+
+## MCP server
+
+The remote MCP server uses the official TypeScript SDK's stateless Streamable
+HTTP transport at `POST /mcp`. Every request requires the same per-user
+`Authorization: Bearer <token>` used by the REST API. Tools derive ownership
+from that token; clients cannot supply a user id.
+
+The tools are `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`,
+`preview_order`, `place_order`, `track_order` and `cancel_order`. They reuse
+the catalog, cart and order services and publish JSON input and output schemas.
+`cancel_order` only cancels an order while its status is `PLACED`.
+
+To get a test bearer token, send the required profile to
+`POST /api/eval/token`, for example:
+
+```json
+{
+  "diet": "veg",
+  "allergens": ["peanut"],
+  "city": "Bengaluru",
+  "budget": 500
+}
+```
+
+The endpoint returns `{"token":"..."}`; use that value only in the MCP
+client's authorization header. A delivery address is also needed to preview
+and place an order, so supply an `address` when creating a test user if the
+client is exercising checkout. In MCP Inspector, connect to the service's
+`/mcp` URL and configure the bearer authorization header. For outside MCP
+clients, `place_order`'s description explains that the client must enforce a
+later-turn “yes”; the server cannot observe chat turns.
 
 ## Dataset validation and assumptions
 
