@@ -5,19 +5,9 @@ import { AuthServiceError, createAuthService } from "./auth-service.js";
 import { getClientIp } from "./client-ip.js";
 import { createRateLimiter } from "./rate-limit.js";
 
-export class DatabaseNotConfiguredError extends Error {}
-
-let pool;
-
-async function probeDatabase() {
-  const connectionString = process.env.DATABASE_URL;
-  if (!connectionString) {
-    throw new DatabaseNotConfiguredError();
-  }
-
-  pool ??= new Pool({ connectionString });
-  await pool.query("SELECT 1");
-}
+const databaseConnectTimeoutMs = 5_000;
+const databaseStatementTimeoutMs = 5_000;
+const databaseProbeTimeoutMs = 8_000;
 
 const defaultRateLimits = Object.freeze({
   "/api/eval/token": { limit: 300, windowMs: 60_000 },
@@ -25,11 +15,63 @@ const defaultRateLimits = Object.freeze({
   "/api/auth/signup": { limit: 20, windowMs: 60 * 60_000 },
 });
 
+export class DatabaseNotConfiguredError extends Error {}
+
+class DatabaseProbeTimeoutError extends Error {}
+
 class RouteError extends Error {
   constructor(status, code, message) {
     super(message);
     this.status = status;
     this.code = code;
+  }
+}
+
+function reportDatabaseFailure(log, event, error) {
+  const errorCode = typeof error?.code === "string" && /^[A-Z0-9_]{1,32}$/.test(error.code)
+    ? error.code
+    : "unknown";
+  log(`${event} code=${errorCode}`);
+}
+
+function createDatabaseProbe({ getDatabaseUrl, createPool, log }) {
+  let pool;
+
+  return async () => {
+    const connectionString = getDatabaseUrl();
+    if (!connectionString) {
+      throw new DatabaseNotConfiguredError();
+    }
+
+    if (!pool) {
+      pool = createPool({
+        connectionString,
+        connectionTimeoutMillis: databaseConnectTimeoutMs,
+        statement_timeout: databaseStatementTimeoutMs,
+      });
+      pool.on("error", (error) => {
+        reportDatabaseFailure(log, "database_idle_client_error", error);
+      });
+    }
+
+    await pool.query({
+      text: "SELECT 1",
+      query_timeout: databaseStatementTimeoutMs,
+    });
+  };
+}
+
+async function withTimeout(action, timeoutMs) {
+  let timer;
+  try {
+    await Promise.race([
+      Promise.resolve().then(action),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new DatabaseProbeTimeoutError()), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -92,13 +134,30 @@ function sendError(response, error) {
   sendJson(response, status, { error: { code, message } });
 }
 
+function sendUnexpectedError(response, log, event, error) {
+  reportDatabaseFailure(log, event, error);
+  if (response.destroyed) {
+    return;
+  }
+  if (response.headersSent) {
+    response.destroy();
+    return;
+  }
+  sendJson(response, 500, { status: "error" });
+}
+
 export function createApiServer({
-  checkDatabase = probeDatabase,
+  checkDatabase,
+  getDatabaseUrl = () => process.env.DATABASE_URL,
+  createPool = (options) => new Pool(options),
+  log = (message) => console.error(message),
+  databaseProbeTimeoutMs: probeTimeoutMs = databaseProbeTimeoutMs,
   authService = null,
   trustRenderProxy = process.env.RENDER === "true",
   rateLimits = {},
   now = () => new Date(),
 } = {}) {
+  const probe = checkDatabase ?? createDatabaseProbe({ getDatabaseUrl, createPool, log });
   const limits = { ...defaultRateLimits, ...rateLimits };
   const rateLimiters = new Map(
     Object.entries(limits).map(([route, config]) => [
@@ -119,6 +178,7 @@ export function createApiServer({
     if (
       typeof process.env.AUTH_TOKEN_SECRET !== "string"
       || Buffer.byteLength(process.env.AUTH_TOKEN_SECRET, "utf8") < 32
+      || !getDatabaseUrl()
     ) {
       throw new AuthServiceError(
         503,
@@ -126,15 +186,11 @@ export function createApiServer({
         "Authentication is not configured.",
       );
     }
-    if (!process.env.DATABASE_URL) {
-      throw new AuthServiceError(
-        503,
-        "auth_not_configured",
-        "Authentication is not configured.",
-      );
-    }
 
-    authPool ??= new Pool({ connectionString: process.env.DATABASE_URL, max: 4 });
+    authPool ??= new Pool({ connectionString: getDatabaseUrl(), max: 4 });
+    authPool.on("error", (error) => {
+      reportDatabaseFailure(log, "database_auth_pool_error", error);
+    });
     resolvedAuthService = createAuthService({
       pool: authPool,
       tokenSecret: process.env.AUTH_TOKEN_SECRET,
@@ -142,12 +198,17 @@ export function createApiServer({
     return resolvedAuthService;
   }
 
-  return createServer(async (request, response) => {
-    const pathname = new URL(request.url, "http://localhost").pathname;
+  async function handleRequest(request, response) {
     try {
+      const pathname = new URL(request.url, "http://localhost").pathname;
+      if (request.method === "GET" && pathname === "/api/live") {
+        sendJson(response, 200, { status: "ok" });
+        return;
+      }
+
       if (request.method === "GET" && pathname === "/api/health") {
         try {
-          await checkDatabase();
+          await withTimeout(probe, probeTimeoutMs);
           sendJson(response, 200, {
             status: "ok",
             database: "connected",
@@ -157,6 +218,9 @@ export function createApiServer({
           const database = error instanceof DatabaseNotConfiguredError
             ? "unconfigured"
             : "unavailable";
+          if (!(error instanceof DatabaseNotConfiguredError)) {
+            reportDatabaseFailure(log, "database_health_probe_failed", error);
+          }
           sendJson(response, 503, { status: "error", database });
         }
         return;
@@ -203,8 +267,18 @@ export function createApiServer({
 
       sendJson(response, 404, { error: { code: "not_found", message: "Not found." } });
     } catch (error) {
-      sendError(response, error);
+      if (error instanceof RouteError || error instanceof AuthServiceError) {
+        sendError(response, error);
+        return;
+      }
+      sendUnexpectedError(response, log, "request_handler_failed", error);
     }
+  }
+
+  return createServer((request, response) => {
+    void handleRequest(request, response).catch((error) => {
+      sendUnexpectedError(response, log, "request_handler_rejected", error);
+    });
   });
 }
 
