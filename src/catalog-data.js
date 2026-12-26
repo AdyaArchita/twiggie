@@ -1,10 +1,13 @@
 import { readFile } from "node:fs/promises";
+import { CANONICAL_ALLERGENS } from "./allergens.js";
 
 export const EXPECTED_CATALOG_COUNTS = Object.freeze({
   restaurantCount: 120,
   dishCount: 3000,
   dishesPerRestaurant: 25,
 });
+
+const canonicalAllergenSet = new Set(CANONICAL_ALLERGENS);
 
 export function rupeesToPaise(rupees) {
   if (typeof rupees !== "number" || !Number.isFinite(rupees) || rupees <= 0) {
@@ -105,6 +108,11 @@ export function validateCatalogData(
       || dish.allergens.some((allergen) => typeof allergen !== "string" || allergen.trim().length === 0)
     ) {
       throw new Error(`Invalid allergens for dish ${dish.id}.`);
+    }
+    if (dish.allergens.some((allergen) => !canonicalAllergenSet.has(allergen))) {
+      throw new Error(
+        `Noncanonical allergen for dish ${dish.id}; expected: ${CANONICAL_ALLERGENS.join(", ")}.`,
+      );
     }
     rupeesToPaise(dish.price);
     if (!Number.isInteger(dish.prep_minutes) || dish.prep_minutes <= 0) {

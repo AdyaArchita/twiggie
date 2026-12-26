@@ -84,3 +84,25 @@ test("accepts the dataset's non-spicy zero level", () => {
   catalog.dishes[0].spice_level = 0;
   assert.doesNotThrow(() => validateCatalogData(catalog, oneOfEach));
 });
+
+test("rejects allergen labels that are not canonical profile values", () => {
+  for (const allergen of ["peanuts", "tree_nuts", "cashew"]) {
+    const catalog = fixture();
+    catalog.dishes[0].allergens = [allergen];
+    assert.throws(
+      () => validateCatalogData(catalog, oneOfEach),
+      /Noncanonical allergen/,
+    );
+  }
+});
+
+test("rejects spice levels outside the supported integer range", () => {
+  for (const spiceLevel of [-1, 6, 2.5]) {
+    const catalog = fixture();
+    catalog.dishes[0].spice_level = spiceLevel;
+    assert.throws(
+      () => validateCatalogData(catalog, oneOfEach),
+      /Invalid spice level/,
+    );
+  }
+});

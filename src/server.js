@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
 import { Pool } from "pg";
 import { AuthServiceError, createAuthService } from "./auth-service.js";
+import { CatalogServiceError, createCatalogService } from "./catalog-service.js";
 import { getClientIp } from "./client-ip.js";
 import { createRateLimiter } from "./rate-limit.js";
 
@@ -153,6 +154,7 @@ export function createApiServer({
   log = (message) => console.error(message),
   databaseProbeTimeoutMs: probeTimeoutMs = databaseProbeTimeoutMs,
   authService = null,
+  catalogService = null,
   trustRenderProxy = process.env.RENDER === "true",
   rateLimits = {},
   now = () => new Date(),
@@ -169,6 +171,7 @@ export function createApiServer({
     ]),
   );
   let resolvedAuthService = authService;
+  let resolvedCatalogService = catalogService;
   let authPool;
 
   function resolveAuthService() {
@@ -206,9 +209,25 @@ export function createApiServer({
     return resolvedAuthService;
   }
 
+  function resolveCatalogService() {
+    if (resolvedCatalogService) {
+      return resolvedCatalogService;
+    }
+    if (!authPool) {
+      throw new AuthServiceError(
+        503,
+        "catalog_not_configured",
+        "Catalog access is not configured.",
+      );
+    }
+    resolvedCatalogService = createCatalogService({ pool: authPool, now });
+    return resolvedCatalogService;
+  }
+
   async function handleRequest(request, response) {
     try {
-      const pathname = new URL(request.url, "http://localhost").pathname;
+      const url = new URL(request.url, "http://localhost");
+      const pathname = url.pathname;
       if (request.method === "GET" && pathname === "/api/live") {
         sendJson(response, 200, { status: "ok" });
         return;
@@ -273,9 +292,44 @@ export function createApiServer({
         return;
       }
 
+      const menuMatch = /^\/api\/restaurants\/([^/]+)\/menu$/.exec(pathname);
+      if (
+        request.method === "GET"
+        && (pathname === "/api/restaurants" || menuMatch)
+      ) {
+        const service = resolveAuthService();
+        const userId = service.authenticate(getBearerToken(request));
+        const profile = await service.getProfile(userId);
+        const catalog = resolveCatalogService();
+        if (menuMatch) {
+          let restaurantId;
+          try {
+            restaurantId = decodeURIComponent(menuMatch[1]);
+          } catch {
+            throw new RouteError(400, "invalid_path", "Restaurant id is invalid.");
+          }
+          sendJson(
+            response,
+            200,
+            await catalog.getRestaurantMenu(profile, restaurantId, url),
+          );
+        } else {
+          sendJson(
+            response,
+            200,
+            await catalog.searchRestaurants(profile, url),
+          );
+        }
+        return;
+      }
+
       sendJson(response, 404, { error: { code: "not_found", message: "Not found." } });
     } catch (error) {
-      if (error instanceof RouteError || error instanceof AuthServiceError) {
+      if (
+        error instanceof RouteError
+        || error instanceof AuthServiceError
+        || error instanceof CatalogServiceError
+      ) {
         sendError(response, error);
         return;
       }
