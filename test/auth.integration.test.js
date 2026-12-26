@@ -210,6 +210,48 @@ test("auth, evaluation tokens and profiles work on twiggie-dev", {
 
     const missingAuth = await request("/api/me/profile");
     assert.equal(missingAuth.status, 401);
+
+    const deletedEvalResponse = await request("/api/eval/token", {
+      method: "POST",
+      body: {
+        diet: "veg",
+        allergens: ["peanut"],
+        city: "Bengaluru",
+        budget: 500,
+      },
+    });
+    assert.equal(deletedEvalResponse.status, 200);
+    const deletedEvalResult = await deletedEvalResponse.json();
+    const deletedUserId = verifyAccessToken(deletedEvalResult.token, secret).userId;
+    userIds.add(deletedUserId);
+
+    const deletedUser = await pool.query(
+      `DELETE FROM twiggie_commerce.users
+       WHERE id = $1 AND is_eval_user = true
+       RETURNING id`,
+      [deletedUserId],
+    );
+    assert.equal(deletedUser.rowCount, 1);
+    userIds.delete(deletedUserId);
+
+    for (const path of [
+      "/api/me/profile",
+      "/api/restaurants",
+      "/api/restaurants/R001/menu",
+    ]) {
+      const response = await request(path, { token: deletedEvalResult.token });
+      assert.equal(response.status, 404, `${path} should reject a deleted user's token`);
+      const body = await response.json();
+      assert.deepEqual(body, {
+        error: {
+          code: "profile_not_found",
+          message: "Profile was not found.",
+        },
+      });
+      assert.equal(Object.hasOwn(body, "items"), false);
+      assert.equal(Object.hasOwn(body, "restaurant"), false);
+      assert.equal(Object.hasOwn(body, "dishes"), false);
+    }
   } finally {
     const closed = once(server, "close");
     server.close();
