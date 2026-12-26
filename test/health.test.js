@@ -1,0 +1,62 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { test } from "node:test";
+import {
+  createHealthServer,
+  DatabaseNotConfiguredError,
+} from "../src/server.js";
+
+async function withServer(options, run) {
+  const server = createHealthServer(options);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+
+  try {
+    const address = server.address();
+    await run(`http://127.0.0.1:${address.port}`);
+  } finally {
+    server.close();
+    await once(server, "close");
+  }
+}
+
+test("health reports success only after the database probe succeeds", async () => {
+  let checks = 0;
+  await withServer({
+    checkDatabase: async () => { checks += 1; },
+    now: () => new Date("2026-01-01T00:00:00.000Z"),
+  }, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/health`);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {
+      status: "ok",
+      database: "connected",
+      checkedAt: "2026-01-01T00:00:00.000Z",
+    });
+    assert.equal(checks, 1);
+  });
+});
+
+test("health reports database configuration and connection failures without details", async () => {
+  for (const [error, expected] of [
+    [new DatabaseNotConfiguredError(), "unconfigured"],
+    [new Error("private database diagnostic"), "unavailable"],
+  ]) {
+    await withServer({ checkDatabase: async () => { throw error; } }, async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/api/health`);
+      assert.equal(response.status, 503);
+      const body = await response.text();
+      assert.deepEqual(JSON.parse(body), { status: "error", database: expected });
+      assert.doesNotMatch(body, /private database diagnostic/);
+    });
+  }
+});
+
+test("other paths do not run the database probe", async () => {
+  let checks = 0;
+  await withServer({ checkDatabase: async () => { checks += 1; } }, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/`);
+    assert.equal(response.status, 404);
+    assert.equal(checks, 0);
+  });
+});
