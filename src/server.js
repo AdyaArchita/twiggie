@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 import { Pool } from "pg";
 import { AuthServiceError, createAuthService } from "./auth-service.js";
 import { CatalogServiceError, createCatalogService } from "./catalog-service.js";
+import { CartServiceError, createCartService } from "./cart-service.js";
 import { getClientIp } from "./client-ip.js";
 import { createRateLimiter } from "./rate-limit.js";
 
@@ -155,6 +156,7 @@ export function createApiServer({
   databaseProbeTimeoutMs: probeTimeoutMs = databaseProbeTimeoutMs,
   authService = null,
   catalogService = null,
+  cartService = null,
   trustRenderProxy = process.env.RENDER === "true",
   rateLimits = {},
   now = () => new Date(),
@@ -172,6 +174,7 @@ export function createApiServer({
   );
   let resolvedAuthService = authService;
   let resolvedCatalogService = catalogService;
+  let resolvedCartService = cartService;
   let authPool;
 
   function resolveAuthService() {
@@ -222,6 +225,21 @@ export function createApiServer({
     }
     resolvedCatalogService = createCatalogService({ pool: authPool, now });
     return resolvedCatalogService;
+  }
+
+  function resolveCartService() {
+    if (resolvedCartService) {
+      return resolvedCartService;
+    }
+    if (!authPool) {
+      throw new AuthServiceError(
+        503,
+        "cart_not_configured",
+        "Cart access is not configured.",
+      );
+    }
+    resolvedCartService = createCartService({ pool: authPool, now });
+    return resolvedCartService;
   }
 
   async function handleRequest(request, response) {
@@ -323,12 +341,66 @@ export function createApiServer({
         return;
       }
 
+      const cartItemMatch = /^\/api\/cart\/items\/([^/]+)$/.exec(pathname);
+      if (
+        pathname === "/api/cart"
+        || pathname === "/api/cart/items"
+        || cartItemMatch
+      ) {
+        const supportedMethod = pathname === "/api/cart"
+          ? request.method === "GET" || request.method === "DELETE"
+          : pathname === "/api/cart/items"
+            ? request.method === "POST"
+            : request.method === "PATCH" || request.method === "DELETE";
+        if (supportedMethod) {
+          const service = resolveAuthService();
+          const userId = service.authenticate(getBearerToken(request));
+          const cart = resolveCartService();
+
+          if (request.method === "GET") {
+            sendJson(response, 200, await cart.getCart(userId));
+          } else if (request.method === "POST") {
+            sendJson(response, 200, await cart.addItem(userId, await readJsonBody(request)));
+          } else if (request.method === "PATCH") {
+            let dishId;
+            try {
+              dishId = decodeURIComponent(cartItemMatch[1]);
+            } catch {
+              throw new RouteError(400, "invalid_path", "Dish id is invalid.");
+            }
+            sendJson(
+              response,
+              200,
+              await cart.setQuantity(userId, dishId, await readJsonBody(request)),
+            );
+          } else if (pathname === "/api/cart/items") {
+            sendJson(
+              response,
+              200,
+              await cart.addItem(userId, await readJsonBody(request)),
+            );
+          } else if (cartItemMatch) {
+            let dishId;
+            try {
+              dishId = decodeURIComponent(cartItemMatch[1]);
+            } catch {
+              throw new RouteError(400, "invalid_path", "Dish id is invalid.");
+            }
+            sendJson(response, 200, await cart.removeItem(userId, dishId));
+          } else {
+            sendJson(response, 200, await cart.clearCart(userId));
+          }
+          return;
+        }
+      }
+
       sendJson(response, 404, { error: { code: "not_found", message: "Not found." } });
     } catch (error) {
       if (
         error instanceof RouteError
         || error instanceof AuthServiceError
         || error instanceof CatalogServiceError
+        || error instanceof CartServiceError
       ) {
         sendError(response, error);
         return;

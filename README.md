@@ -1,8 +1,9 @@
 # Twiggy Genie
 
 This repository currently contains the health-check service, catalog migration
-and seed foundation, and the auth/profile API slice. The commerce endpoints,
-MCP server, and Genie agent are not implemented yet.
+and seed foundation, auth/profile API, catalog search/menu API, and single-
+restaurant cart API. Order checkout, the MCP server, and Genie agent are not
+implemented yet.
 
 ## Health endpoint
 
@@ -95,6 +96,31 @@ coordinates. Search and menu results omit restaurant descriptions, which
 contain untrusted dataset text. Prices come from the server-side catalogue in
 paise. Opening status uses `Asia/Kolkata`; ETA is an estimate based on
 straight-line distance at an assumed 20 km/h.
+
+## Cart API
+
+Cart endpoints require a bearer token and derive ownership only from that
+token. Each user has at most one active cart, and a cart can contain dishes
+from only one restaurant. Adding a dish from another restaurant returns
+`409 mixed_restaurants` without changing the cart.
+
+- `GET /api/cart` returns the authenticated user's cart and server-calculated
+  subtotal in paise.
+- `POST /api/cart/items` accepts `dish_id` and optional `quantity` (default 1).
+- `PATCH /api/cart/items/:dishId` accepts a new `quantity`.
+- `DELETE /api/cart/items/:dishId` removes a line.
+- `DELETE /api/cart` clears the active cart.
+
+Quantities are limited to 1–99 per dish. The server reads prices from the
+catalogue and rejects client-supplied price fields. Cart lines retain the
+server-observed add price; `GET /api/cart` reports `price_changed` if the
+catalogue price later differs. Add and quantity changes recheck the current
+profile diet and allergens and require the restaurant to be open. Dishes with
+empty/unknown allergen data are always refused by cart mutations. Checkout and
+order placement are not implemented in this slice; they must repeat these
+checks inside the order transaction. The schema includes preview, order-item
+snapshot and status-event storage; `(user_id, idempotency_key)` is unique as a
+database-level duplicate-order guard.
 
 ## Dataset validation and assumptions
 
