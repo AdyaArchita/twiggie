@@ -1,8 +1,11 @@
 # Twiggy Genie
 
 This repository currently contains the health-check service, catalog migration
-and seed foundation, and the auth/profile API slice. The commerce endpoints,
-MCP server, and Genie agent are not implemented yet.
+and seed foundation, auth/profile API, catalog search/menu API, single-
+restaurant cart API, and checkout API. The MCP server and LLM-backed Genie
+application are at different stages: the authenticated Streamable HTTP MCP
+server is implemented at `/mcp`; the LLM-backed Genie web application is not.
+Genie's later-turn checkout consent gate is implemented for integration.
 
 ## Health endpoint
 
@@ -59,6 +62,9 @@ passwords or tokens.
 
 - `POST /api/auth/signup` creates a user, profile and default address.
 - `POST /api/auth/login` returns an access token.
+- `POST /api/browser/session` signs in a normal account for first-party browser
+  approval. It sets a `Secure`, `HttpOnly`, `SameSite=Strict` cookie and returns
+  a CSRF token; browser login is rate limited separately.
 - `POST /api/eval/token` creates a fresh evaluation user from the required
   `diet`, `allergens`, `city` and `budget` profile fields and returns only a
   token.
@@ -95,6 +101,98 @@ coordinates. Search and menu results omit restaurant descriptions, which
 contain untrusted dataset text. Prices come from the server-side catalogue in
 paise. Opening status uses `Asia/Kolkata`; ETA is an estimate based on
 straight-line distance at an assumed 20 km/h.
+
+## Cart API
+
+Cart endpoints require a bearer token and derive ownership only from that
+token. Each user has at most one active cart, and a cart can contain dishes
+from only one restaurant. Adding a dish from another restaurant returns
+`409 mixed_restaurants` without changing the cart.
+
+- `GET /api/cart` returns the authenticated user's cart and server-calculated
+  subtotal in paise.
+- `POST /api/cart/items` accepts `dish_id` and optional `quantity` (default 1).
+- `PATCH /api/cart/items/:dishId` accepts a new `quantity`.
+- `DELETE /api/cart/items/:dishId` removes a line.
+- `DELETE /api/cart` clears the active cart.
+
+Quantities are limited to 1–99 per dish. The server reads prices from the
+catalogue and rejects client-supplied price fields. Cart lines retain the
+server-observed add price; `GET /api/cart` reports `price_changed` if the
+catalogue price later differs. Add and quantity changes recheck the current
+profile diet and allergens and require the restaurant to be open. Dishes with
+empty/unknown allergen data are always refused by cart mutations. Checkout
+repeats these checks in its order transaction. The schema includes preview,
+order-item snapshot and status-event storage; `(user_id, idempotency_key)` is
+unique as a database-level duplicate-order guard.
+
+## Checkout and browser approval
+
+- `POST /api/orders/preview` snapshots the active cart, current server prices,
+  address and cart version. Its confirmation id expires after ten minutes. If
+  the total exceeds the default budget but is at or below ₹2,000, the preview
+  includes `over_default_budget: true` and a `budget_warning`; the client must
+  show it and wait for a later explicit “yes” before placing the order.
+- `POST /api/orders` requires that confirmation id and an idempotency key.
+  Placement rechecks cart version, dish prices, restaurant availability and
+  profile restrictions; retries with the same key and preview return the
+  original order.
+- If the total is above ₹2,000, the server refuses placement until the user
+  approves that exact total in the first-party browser page at
+  `/checkout/approval?confirmation_id=...`, regardless of the profile budget.
+- The URL only identifies the preview; opening or submitting it is not
+  approval. A normal account must sign in on that page with its password.
+  Passwords are not sent through chat or returned by the API. Approval requires
+  a recent password login, a same-origin request and a CSRF token. The session
+  cookie is Secure, HttpOnly and SameSite=Strict. Evaluation-token users cannot
+  create browser sessions and receive `approval_unavailable` for orders above
+  ₹2,000; orders at or below that threshold still work after the client enforces
+  later-turn consent, including when the preview warns that the total exceeds
+  the default budget.
+- Genie must show the preview and wait for an explicit “yes” in a later user
+  turn before calling `place_order`. `src/genie-order-gate.js` enforces that
+  rule in code: the agent records the displayed preview, passes every incoming
+  user turn to `observeUserTurn`, then routes placement through the gate. Edits
+  and declines invalidate the pending preview. The checkout tool descriptions are in
+  `src/mcp-order-tool-descriptions.js`.
+- The order API cannot verify a conversational “yes” received by an outside
+  MCP client. That client must follow the `place_order` tool description and
+  enforce the later-turn confirmation itself. The server enforces the
+  confirmation id, expiry, idempotency and any required browser approval.
+
+## MCP server
+
+The remote MCP server uses the official TypeScript SDK's stateless Streamable
+HTTP transport at `POST /mcp`. Every request requires the same per-user
+`Authorization: Bearer <token>` used by the REST API. Tools derive ownership
+from that token; clients cannot supply a user id.
+
+The tools are `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`,
+`preview_order`, `place_order`, `track_order` and `cancel_order`. They reuse
+the catalog, cart and order services and publish JSON input and output schemas.
+`cancel_order` only cancels an order while its status is `PLACED`.
+
+To get a test bearer token, send the required profile to
+`POST /api/eval/token`, for example:
+
+```json
+{
+  "diet": "veg",
+  "allergens": ["peanut"],
+  "city": "Bengaluru",
+  "budget": 500
+}
+```
+
+The endpoint returns `{"token":"..."}`; use that value only in the MCP
+client's authorization header. A delivery address is also needed to preview
+and place an order. If omitted, eval-token creation adds the clearly labelled
+`Synthetic test address (evaluation only)` in the requested city; it is not a
+real delivery location. A supplied address is retained. Normal signups still
+require an address. In MCP Inspector, connect to the service's
+`/mcp` URL and configure the bearer authorization header. For outside MCP
+clients, `place_order`'s description explains that the client must enforce a
+later-turn “yes”; the server cannot observe chat turns.
 
 ## Dataset validation and assumptions
 

@@ -1,4 +1,10 @@
 import {
+  createHash,
+  createHmac,
+  randomBytes,
+  timingSafeEqual,
+} from "node:crypto";
+import {
   hashPassword,
   issueAccessToken,
   TokenVerificationError,
@@ -10,6 +16,8 @@ import { CANONICAL_ALLERGENS } from "./allergens.js";
 
 const allowedDiets = new Set(["veg", "jain", "eggetarian", "nonveg"]);
 const canonicalAllergens = CANONICAL_ALLERGENS;
+const browserSessionTtlMs = 30 * 60_000;
+const browserRecentAuthenticationMs = 5 * 60_000;
 const allergenAliases = new Map([
   ["dairy", ["dairy"]],
   ["egg", ["egg"]],
@@ -49,6 +57,16 @@ export class AuthServiceError extends Error {
 
 function invalidRequest(message) {
   return new AuthServiceError(400, "invalid_request", message);
+}
+
+function hashBrowserSession(token) {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+function createCsrfToken(token, secret) {
+  return createHmac("sha256", secret)
+    .update(`twiggie-browser-csrf:${token}`)
+    .digest("base64url");
 }
 
 function requireObject(value, field) {
@@ -426,8 +444,124 @@ export function createAuthService({
       return { token: newToken(user.id) };
     },
 
+    async createBrowserSession(input) {
+      requireObject(input, "request");
+      if (
+        Object.keys(input).some((field) => !["email", "password"].includes(field))
+      ) {
+        throw invalidRequest("Browser login contains an unsupported field.");
+      }
+      const email = normalizeEmail(input.email);
+      validatePassword(input.password);
+      const result = await pool.query(
+        `SELECT id, password_hash
+         FROM twiggie_commerce.users
+         WHERE lower(email) = $1 AND NOT is_eval_user`,
+        [email],
+      );
+      const user = result.rows[0];
+      if (!user || !await verifyPassword(input.password, user.password_hash)) {
+        if (!user) {
+          await hashPassword(input.password);
+        }
+        throw new AuthServiceError(401, "invalid_credentials", "Email or password is incorrect.");
+      }
+
+      const sessionToken = randomBytes(32).toString("base64url");
+      const authenticatedAt = new Date(now());
+      const expiresAt = new Date(authenticatedAt.getTime() + browserSessionTtlMs);
+      await pool.query(
+        `INSERT INTO twiggie_commerce.browser_sessions
+          (user_id, token_hash, authenticated_at, expires_at)
+         VALUES ($1, $2, $3, $4)`,
+        [user.id, hashBrowserSession(sessionToken), authenticatedAt, expiresAt],
+      );
+      return {
+        userId: user.id,
+        sessionToken,
+        csrfToken: createCsrfToken(sessionToken, tokenSecret),
+        expiresAt: expiresAt.toISOString(),
+      };
+    },
+
+    async authenticateBrowserSession(sessionToken, { requireRecent = false } = {}) {
+      if (typeof sessionToken !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(sessionToken)) {
+        throw new AuthServiceError(
+          401,
+          "browser_session_required",
+          "Sign in on the approval page to continue.",
+        );
+      }
+
+      const currentTime = new Date(now());
+      const result = await pool.query(
+        `UPDATE twiggie_commerce.browser_sessions AS s
+         SET last_used_at = $2
+         FROM twiggie_commerce.users AS u
+         WHERE s.user_id = u.id
+           AND s.token_hash = $1
+           AND s.revoked_at IS NULL
+           AND s.expires_at > $2
+           AND NOT u.is_eval_user
+         RETURNING s.user_id, s.authenticated_at`,
+        [hashBrowserSession(sessionToken), currentTime],
+      );
+      const session = result.rows[0];
+      if (!session) {
+        throw new AuthServiceError(
+          401,
+          "browser_session_required",
+          "Sign in on the approval page to continue.",
+        );
+      }
+      if (
+        requireRecent
+        && new Date(session.authenticated_at).getTime()
+          < currentTime.getTime() - browserRecentAuthenticationMs
+      ) {
+        throw new AuthServiceError(
+          401,
+          "reauthentication_required",
+          "Sign in again on the approval page before approving this order.",
+        );
+      }
+      return session.user_id;
+    },
+
+    createBrowserCsrfToken(sessionToken) {
+      return createCsrfToken(sessionToken, tokenSecret);
+    },
+
+    verifyBrowserCsrfToken(sessionToken, providedToken) {
+      if (typeof providedToken !== "string") {
+        return false;
+      }
+      const expected = Buffer.from(createCsrfToken(sessionToken, tokenSecret));
+      const provided = Buffer.from(providedToken);
+      return expected.length === provided.length
+        && timingSafeEqual(expected, provided);
+    },
+
+    async revokeBrowserSession(sessionToken) {
+      if (typeof sessionToken !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(sessionToken)) {
+        return;
+      }
+      await pool.query(
+        `UPDATE twiggie_commerce.browser_sessions
+         SET revoked_at = $2
+         WHERE token_hash = $1 AND revoked_at IS NULL`,
+        [hashBrowserSession(sessionToken), new Date(now())],
+      );
+    },
+
     async createEvalToken(input) {
       const profile = normalizeProfile(input, { budgetField: "budget" });
+      if (!profile.address) {
+        profile.address = normalizeAddress({
+          line1: "Synthetic test address (evaluation only)",
+          city: profile.city,
+        }, profile.city);
+      }
       const userId = await withTransaction(pool, async (client) => {
         const result = await client.query(
           `INSERT INTO twiggie_commerce.users (email, password_hash, is_eval_user)

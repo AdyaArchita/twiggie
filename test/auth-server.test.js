@@ -203,3 +203,39 @@ test("evaluation-token rate limiting ignores spoofed X-Forwarded-For prefixes", 
     assert.equal(issued, 2);
   });
 });
+
+test("browser password login is rate limited and requires a same-origin request", async () => {
+  let sessionsCreated = 0;
+  const authService = {
+    async createBrowserSession() {
+      sessionsCreated += 1;
+      return {
+        sessionToken: "a".repeat(43),
+        csrfToken: "csrf-token",
+        expiresAt: "2026-01-01T00:30:00.000Z",
+      };
+    },
+  };
+  await withServer({
+    authService,
+    checkDatabase: async () => {},
+    rateLimits: { "/api/browser/session": { limit: 1, windowMs: 60_000 } },
+  }, async (baseUrl) => {
+    const login = async (origin) => fetch(`${baseUrl}/api/browser/session`, {
+      method: "POST",
+      headers: {
+        origin,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ email: "user@example.test", password: "not-a-real-password" }),
+    });
+
+    const crossOrigin = await login("https://attacker.example");
+    assert.equal(crossOrigin.status, 403);
+    const first = await login(baseUrl);
+    assert.equal(first.status, 200);
+    const second = await login(baseUrl);
+    assert.equal(second.status, 429);
+    assert.equal(sessionsCreated, 1);
+  });
+});
