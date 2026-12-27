@@ -12,32 +12,13 @@ import {
   verifyAccessToken,
   verifyPassword,
 } from "./auth-crypto.js";
-import { CANONICAL_ALLERGENS } from "./allergens.js";
+import { ALLERGEN_ALIASES, CANONICAL_ALLERGENS } from "./allergens.js";
 
 const allowedDiets = new Set(["veg", "jain", "eggetarian", "nonveg"]);
 const canonicalAllergens = CANONICAL_ALLERGENS;
 const browserSessionTtlMs = 30 * 60_000;
 const browserRecentAuthenticationMs = 5 * 60_000;
-const allergenAliases = new Map([
-  ["dairy", ["dairy"]],
-  ["egg", ["egg"]],
-  ["eggs", ["egg"]],
-  ["gluten", ["gluten"]],
-  ["ground_nut", ["peanut"]],
-  ["ground_nuts", ["peanut"]],
-  ["groundnut", ["peanut"]],
-  ["groundnuts", ["peanut"]],
-  ["milk", ["dairy"]],
-  ["peanut", ["peanut"]],
-  ["peanuts", ["peanut"]],
-  ["shellfish", ["shellfish"]],
-  ["soy", ["soy"]],
-  ["soya", ["soy"]],
-  ["tree_nut", ["tree_nut"]],
-  ["tree_nuts", ["tree_nut"]],
-  ["wheat", ["gluten"]],
-  ["nuts", ["peanut", "tree_nut"]],
-]);
+const allergenAliases = ALLERGEN_ALIASES;
 const canonicalCities = new Map([
   "bengaluru",
   "mumbai",
@@ -526,6 +507,14 @@ export function createAuthService({
         );
       }
       return session.user_id;
+    },
+
+    async issueBrowserSessionAccessToken(sessionToken) {
+      const userId = await this.authenticateBrowserSession(sessionToken);
+      return {
+        userId,
+        accessToken: newToken(userId),
+      };
     },
 
     createBrowserCsrfToken(sessionToken) {

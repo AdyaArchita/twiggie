@@ -66,6 +66,11 @@ export function createGenieOrderGate({ placeOrder }) {
       return true;
     },
 
+    invalidatePreview(conversationId) {
+      const conversation = normalizeIdentifier(conversationId, "conversationId");
+      pendingPreviews.delete(conversation);
+    },
+
     async placeOrder({
       conversationId,
       confirmationId,
