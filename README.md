@@ -5,6 +5,12 @@ HTTP MCP server at `/mcp`, and Genie, Twiggy's browser-based food-ordering
 assistant at `/genie`. Genie uses the same MCP tools as outside clients and
 enforces its later-turn checkout consent gate in server-side code.
 
+**Live app:** https://twiggie.onrender.com/genie  
+**MCP endpoint:** `https://twiggie.onrender.com/mcp` (bearer token from `POST /api/eval/token`)
+
+> Restaurants are open 10:00–23:00 IST, so ordering works only in that window.
+> The free-plan server may be slow on the first request.
+
 ## Health endpoint
 
 `GET /api/health` runs `SELECT 1` against Postgres and reports:
