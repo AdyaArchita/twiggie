@@ -18,6 +18,13 @@ function createFakeElement(tagName = "div") {
     scrollTop: 0,
     scrollHeight: 0,
     dataset: {},
+    get className() {
+      return [...classes].join(" ");
+    },
+    set className(value) {
+      classes.clear();
+      String(value ?? "").split(/\s+/).filter(Boolean).forEach((n) => classes.add(n));
+    },
     classList: {
       add: (...names) => names.forEach((n) => classes.add(n)),
       remove: (...names) => names.forEach((n) => classes.delete(n)),
@@ -42,8 +49,24 @@ function createFakeElement(tagName = "div") {
     setAttribute(name, value) {
       attributes.set(name, String(value));
     },
+    removeAttribute(name) {
+      attributes.delete(name);
+      if (name.startsWith("data-")) {
+        const camel = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        delete this.dataset[camel];
+      }
+    },
     getAttribute(name) {
-      return attributes.get(name) ?? null;
+      if (attributes.has(name)) {
+        return attributes.get(name);
+      }
+      if (name.startsWith("data-")) {
+        const camel = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        if (Object.hasOwn(this.dataset, camel)) {
+          return String(this.dataset[camel]);
+        }
+      }
+      return null;
     },
     append(...nodes) {
       this.children.push(...nodes);
@@ -53,11 +76,30 @@ function createFakeElement(tagName = "div") {
     },
     remove() {},
     focus() {},
-    querySelector() {
-      return createFakeElement();
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] ?? createFakeElement();
     },
-    querySelectorAll() {
-      return [];
+    querySelectorAll(selector) {
+      const results = [];
+      const matches = (el) => {
+        if (selector === "[data-busy-lock]") {
+          return el.getAttribute("data-busy-lock") !== null;
+        }
+        if (selector.startsWith(".")) {
+          return el.classList.contains(selector.slice(1));
+        }
+        return false;
+      };
+      const walk = (el) => {
+        for (const child of el.children ?? []) {
+          if (matches(child)) {
+            results.push(child);
+          }
+          walk(child);
+        }
+      };
+      walk(this);
+      return results;
     },
     addEventListener(event, handler) {
       if (!listeners.has(event)) {
@@ -161,6 +203,18 @@ async function loadGenieMockHarness() {
         renderDishCards(result);
         return messages.children;
       },
+      renderRestaurantCards(items) {
+        renderRestaurantCards(items);
+        return messages.children;
+      },
+      renderPreview(preview) {
+        renderPreview(preview);
+        return messages.children;
+      },
+      supersedeActivePreview,
+      markActivePreviewOrdered,
+      setBusy,
+      getMessages: () => messages,
       getAllergens: () => [...mockProfileAllergens],
       getPendingPreview: () => mockPendingPreview,
       getDishes: () => MOCK_DISHES.map((d) => ({ ...d, allergens: [...d.allergens] })),
@@ -270,4 +324,80 @@ test("mock preview_order and checkout enforce allergy declared after adding cash
   assert.equal(previewResult.is_error, true);
   assert.match(String(previewResult.result), /allergen_conflict/);
   assert.match(String(previewResult.result), /Cashew Kurma Parotta/);
+});
+
+test("setBusy re-enables open View menu, Add to cart, and active confirm buttons while keeping closed and old previews disabled", async () => {
+  const mock = await loadGenieMockHarness();
+  const findButtons = (node, list = []) => {
+    if (node.tagName === "BUTTON") {
+      list.push(node);
+    }
+    for (const child of node.children ?? []) {
+      findButtons(child, list);
+    }
+    return list;
+  };
+
+  mock.setBusy(true);
+  mock.renderDishCards({
+    restaurant: { name: "Open Kitchen" },
+    items: [{ id: "d1", name: "Plain Dosa", veg_type: "veg", allergens: ["dairy"], price_paise: 15000 }],
+  });
+  mock.renderRestaurantCards([
+    { id: "r-open", name: "Open Kitchen", is_open_now: true },
+    { id: "r-closed", name: "Closed Kitchen", is_open_now: false },
+  ]);
+  mock.renderPreview({
+    confirmation_id: "conf-1",
+    total_paise: 15000,
+    items: [{ name: "Plain Dosa", veg_type: "veg", quantity: 1, line_total_paise: 15000 }],
+    address: { line1: "12 Sample Road", city: "Bengaluru" },
+    browser_approval_required: false,
+  });
+  // Second preview supersedes the first.
+  mock.renderPreview({
+    confirmation_id: "conf-2",
+    total_paise: 30000,
+    items: [{ name: "Plain Dosa", veg_type: "veg", quantity: 2, line_total_paise: 30000 }],
+    address: { line1: "12 Sample Road", city: "Bengaluru" },
+    browser_approval_required: false,
+  });
+
+  // While busy, all buttons are disabled.
+  let buttons = findButtons(mock.getMessages());
+  const openBtn = buttons.find((b) => b.textContent === "View menu");
+  const closedBtn = buttons.find((b) => b.textContent === "Currently closed");
+  const addBtn = buttons.find((b) => b.textContent === "Add to cart");
+  const confirmBtns = buttons.filter((b) => b.classList.contains("confirm-order"));
+  assert.equal(confirmBtns.length, 2);
+  const [oldConfirm, activeConfirm] = confirmBtns;
+
+  assert.equal(openBtn.disabled, true);
+  assert.equal(closedBtn.disabled, true);
+  assert.equal(addBtn.disabled, true);
+  assert.equal(oldConfirm.disabled, true);
+  assert.equal(activeConfirm.disabled, true);
+  assert.equal(oldConfirm.getAttribute("data-busy-lock"), null);
+  assert.equal(activeConfirm.getAttribute("data-busy-lock"), "");
+
+  // When reply finishes, only data-busy-lock buttons re-enable.
+  mock.setBusy(false);
+  assert.equal(openBtn.disabled, false);
+  assert.equal(addBtn.disabled, false);
+  assert.equal(activeConfirm.disabled, false);
+  assert.equal(closedBtn.disabled, true);
+  assert.equal(oldConfirm.disabled, true);
+
+  // After order is placed, the active confirm button is permanently disabled even across future setBusy cycles.
+  mock.markActivePreviewOrdered();
+  assert.equal(activeConfirm.textContent, "Order placed");
+  assert.equal(activeConfirm.getAttribute("data-busy-lock"), null);
+  assert.equal(activeConfirm.disabled, true);
+  mock.setBusy(true);
+  mock.setBusy(false);
+  assert.equal(activeConfirm.disabled, true);
+  assert.equal(oldConfirm.disabled, true);
+  assert.equal(closedBtn.disabled, true);
+  assert.equal(openBtn.disabled, false);
+  assert.equal(addBtn.disabled, false);
 });
