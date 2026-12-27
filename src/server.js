@@ -727,6 +727,19 @@ export function createApiServer({
         );
         return;
       }
+      const orderCancelMatch = /^\/api\/orders\/([^/]+)\/cancel$/.exec(pathname);
+      if (orderCancelMatch && request.method === "POST") {
+        const auth = resolveAuthService();
+        const userId = auth.authenticate(getBearerToken(request));
+        let orderId;
+        try {
+          orderId = decodeURIComponent(orderCancelMatch[1]);
+        } catch {
+          throw new RouteError(400, "invalid_path", "Order id is invalid.");
+        }
+        sendJson(response, 200, await resolveOrderService().cancelOrder(userId, orderId));
+        return;
+      }
       const orderMatch = /^\/api\/orders\/([^/]+)$/.exec(pathname);
       if (orderMatch && request.method === "GET") {
         const auth = resolveAuthService();

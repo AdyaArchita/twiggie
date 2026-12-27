@@ -8,6 +8,7 @@
     "test": "node --test",
     "db:migrate": "node scripts/migrate.js",
     "db:seed": "node scripts/seed.js",
+    "eval": "node scripts/eval.js",
     "test:db": "node --test test/catalog.integration.test.js test/auth.integration.test.js"
   },
   "engines": {

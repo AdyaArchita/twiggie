@@ -260,7 +260,64 @@ filters; an explicit `max_price` can override the default budget, but cannot
 override allergen exclusion.
 
 The dataset does not specify an opening-hours timezone; the API interprets
-hours in `Asia/Kolkata` and supports intervals that cross midnight. The brief
-defines ETA as prep time plus distance-based travel time but does not specify a
-travel model; the API uses straight-line distance at an assumed 20 km/h,
-without road routing or traffic.
+hours in `Asia/Kolkata` (`10:00–23:00 IST` for the seeded restaurants) and
+supports intervals that cross midnight. Live ordering requires restaurants to
+be open in IST; `scripts/eval.js` uses a fixed daytime clock (`12:30 IST`) so
+evaluations remain runnable at night. The brief defines ETA as prep time plus
+distance-based travel time but does not specify a travel model; the API uses
+straight-line distance at an assumed 20 km/h, without road routing or traffic.
+
+## Order lifecycle, REST cancel & partial features
+
+- **Restart-safe order status simulator**: `trackOrder` and `cancelOrder` in
+  `src/order-service.js` derive the current status from `orders.created_at`
+  (`0–5 min: PLACED`, `5–10 min: ACCEPTED`, `10–18 min: PREPARING`,
+  `18–25 min: OUT_FOR_DELIVERY`, `25+ min: DELIVERED`) and append any newly
+  crossed transitions to `order_status_events` with `actor = 'SIMULATOR'`.
+  Orders survive Render free-plan restarts without background timers.
+- **REST & MCP cancel parity**: Both `POST /api/orders/:id/cancel` (bearer
+  auth) and MCP `cancel_order` call the shared `orderService.cancelOrder`.
+  Cancellation is allowed only while effective status is `PLACED` (< 5 minutes).
+- **Architecture**: See [ARCHITECTURE.md](ARCHITECTURE.md) for components,
+  data model, request flow, safety rules, trade-offs, and known limitations.
+- **Partial features**:
+  - **Preference memory (partial)**: Chat-detected allergies can be saved to
+    Postgres via an explicit consent card (`POST /api/genie/profile/allergens`).
+    Soft preferences (cuisines, spice level) are not yet persisted.
+  - **Live tracking (partial)**: `track_order` returns restart-safe simulated
+    status and `/genie` renders a 5-phase timeline, but status updates are not
+    yet pushed automatically over SSE.
+
+## Evaluation results (`scripts/eval.js` on `twiggie-dev`)
+
+Run against `twiggie-dev` only (the script refuses to run unless
+`NEON_BRANCH_NAME=twiggie-dev`):
+
+```powershell
+node scripts/eval.js --load-test-env --with-agent
+```
+
+Latest run (`2026-12-27`, fixed test clock `2026-12-27T12:30+05:30`,
+`gemini-3.5-flash-lite` for `E26`):
+
+| Metric | Value |
+|---|---|
+| Total cases | `26` (`25` MCP/REST + `1` live Gemini agent turn) |
+| Passed | **`25`** |
+| Failed | **`1`** (`E25`) |
+| Task success rate | **`96.2%`** |
+| Constraint violations | **`0`** |
+| Average tool calls / case | `1.54` |
+| Average latency / case | `2286 ms` |
+| Estimated Gemini cost | `$0.000282` |
+
+### Notable failures / notes (unmodified)
+- **`FAIL E25 [lifecycle]`**: `after_12m=PLACED`, `late_cancel` succeeded.
+  Cause: Postgres defaulted `orders.created_at` to the real DB wall clock
+  (`now()`, ~`17:26Z`), while the eval script jumped its injected JS test clock
+  to `07:12Z` (earlier than `created_at`), so elapsed time clamped to `0`.
+  The unit tests in `test/order-simulator.test.js` verify the 5-minute `PLACED`
+  window and `SIMULATOR` transition persistence directly.
+- **`PASS E13 [diet]`**: blocked with `restaurant_outside_profile_city` rather
+  than `diet_restriction` because the first matching non-veg fixture dish was
+  in another city. No constraint violation occurred.
