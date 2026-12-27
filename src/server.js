@@ -7,6 +7,8 @@ import { CatalogServiceError, createCatalogService } from "./catalog-service.js"
 import { CartServiceError, createCartService } from "./cart-service.js";
 import { OrderServiceError, createOrderService } from "./order-service.js";
 import { handleMcpRequest } from "./mcp-server.js";
+import { createGenieAgent, GenieAgentError } from "./genie-agent.js";
+import { canonicalizeAllergens } from "./allergens.js";
 import { getClientIp } from "./client-ip.js";
 import { createRateLimiter } from "./rate-limit.js";
 
@@ -215,7 +217,8 @@ function sendError(response, error) {
   const code = typeof error?.code === "string" ? error.code : "internal_error";
   const message = status < 500
     ? error.message
-    : status === 503 && code === "auth_not_configured"
+    : status === 503
+      && ["auth_not_configured", "genie_not_configured"].includes(code)
       ? error.message
       : "Internal server error.";
   sendJson(response, status, { error: { code, message } });
@@ -246,6 +249,9 @@ export function createApiServer({
   trustRenderProxy = process.env.RENDER === "true",
   rateLimits = {},
   now = () => new Date(),
+  genieAgent = null,
+  geminiApiKey = process.env.GEMINI_API_KEY,
+  geminiModel = process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite",
 } = {}) {
   const probe = checkDatabase ?? createDatabaseProbe({ getDatabaseUrl, createPool, log });
   const limits = { ...defaultRateLimits, ...rateLimits };
@@ -263,6 +269,12 @@ export function createApiServer({
   let resolvedCartService = cartService;
   let resolvedOrderService = orderService;
   let authPool;
+  let server;
+  const genie = genieAgent ?? createGenieAgent({
+    apiKey: geminiApiKey,
+    model: geminiModel,
+    now: () => now().getTime(),
+  });
 
   function resolveAuthService() {
     if (resolvedAuthService) {
@@ -344,6 +356,25 @@ export function createApiServer({
     return resolvedOrderService;
   }
 
+  function localMcpUrl() {
+    const address = server?.address();
+    if (!address || typeof address === "string") {
+      throw new GenieAgentError(
+        503,
+        "mcp_unavailable",
+        "Twiggy's commerce tools are not ready yet. Try again shortly.",
+      );
+    }
+    return `http://127.0.0.1:${address.port}/mcp`;
+  }
+
+  function writeSse(response, event, data) {
+    if (response.destroyed || !response.writable) {
+      throw new GenieAgentError(499, "client_disconnected", "The chat connection closed.");
+    }
+    response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  }
+
   async function handleRequest(request, response) {
     try {
       const url = new URL(request.url, "http://localhost");
@@ -369,6 +400,159 @@ export function createApiServer({
 
       if (request.method === "GET" && pathname === "/api/live") {
         sendJson(response, 200, { status: "ok" });
+        return;
+      }
+
+      if (request.method === "GET" && pathname === "/api/genie/ui-config") {
+        const localMockEnabled = process.env.NODE_ENV !== "production"
+          && process.env.RENDER !== "true"
+          && process.env.GENIE_LOCAL_MOCK === "true";
+        sendJson(response, 200, { local_mock_enabled: localMockEnabled });
+        return;
+      }
+
+      if (request.method === "GET" && pathname === "/genie") {
+        const page = await readFile(new URL("../public/genie.html", import.meta.url));
+        sendText(response, 200, page, "text/html; charset=utf-8", {
+          "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+          "referrer-policy": "no-referrer",
+        });
+        return;
+      }
+      if (request.method === "GET" && pathname === "/genie.js") {
+        const script = await readFile(new URL("../public/genie.js", import.meta.url));
+        sendText(response, 200, script, "text/javascript; charset=utf-8", {
+          "content-security-policy": "default-src 'self'; object-src 'none'; base-uri 'none'",
+          "referrer-policy": "no-referrer",
+        });
+        return;
+      }
+      if (request.method === "GET" && pathname === "/genie.css") {
+        const style = await readFile(new URL("../public/genie.css", import.meta.url));
+        sendText(response, 200, style, "text/css; charset=utf-8", {
+          "content-security-policy": "default-src 'self'; object-src 'none'; base-uri 'none'",
+          "referrer-policy": "no-referrer",
+        });
+        return;
+      }
+
+      if (request.method === "GET" && pathname === "/api/genie/cart") {
+        const auth = resolveAuthService();
+        const { accessToken } = await auth.issueBrowserSessionAccessToken(
+          getBrowserSessionToken(request),
+        );
+        const cart = await genie.viewCart({
+          accessToken,
+          mcpUrl: localMcpUrl(),
+          signal: AbortSignal.timeout(20_000),
+        });
+        sendJson(response, 200, cart);
+        return;
+      }
+
+      if (request.method === "POST" && pathname === "/api/genie/profile/allergens") {
+        requireSameOrigin(request);
+        const auth = resolveAuthService();
+        const sessionToken = getBrowserSessionToken(request);
+        const userId = await requireBrowserSession(request, auth);
+        requireBrowserCsrf(request, auth, sessionToken);
+        const body = await readJsonBody(request, 4 * 1024);
+        if (
+          Object.keys(body).some((field) => field !== "allergens")
+          || !Array.isArray(body.allergens)
+          || body.allergens.length === 0
+          || body.allergens.length > 32
+          || body.allergens.some((item) => typeof item !== "string")
+        ) {
+          throw new RouteError(
+            400,
+            "invalid_request",
+            "Supply a non-empty list of allergens to save.",
+          );
+        }
+        const canonical = canonicalizeAllergens(body.allergens);
+        if (canonical.length === 0) {
+          throw new RouteError(
+            400,
+            "invalid_request",
+            "No supported allergens were provided.",
+          );
+        }
+        const current = await auth.getProfile(userId);
+        const merged = canonicalizeAllergens([
+          ...(Array.isArray(current?.allergens) ? current.allergens : []),
+          ...canonical,
+        ]);
+        const updated = await auth.updateProfile(userId, { allergens: merged });
+        sendJson(response, 200, { allergens: updated.allergens });
+        return;
+      }
+
+      if (request.method === "POST" && pathname === "/api/genie/chat") {
+        requireSameOrigin(request);
+        const auth = resolveAuthService();
+        const sessionToken = getBrowserSessionToken(request);
+        const { userId, accessToken } = await auth.issueBrowserSessionAccessToken(sessionToken);
+        requireBrowserCsrf(request, auth, sessionToken);
+        if (!genie.isConfigured()) {
+          throw new GenieAgentError(
+            503,
+            "genie_not_configured",
+            "Genie chat is not configured on this server.",
+          );
+        }
+        const body = await readJsonBody(request, 8 * 1024);
+        if (
+          Object.keys(body).some((field) => !["conversation_id", "message"].includes(field))
+          || typeof body.message !== "string"
+          || body.message.trim().length === 0
+          || body.message.length > 2000
+        ) {
+          throw new RouteError(
+            400,
+            "invalid_request",
+            "Send a message between 1 and 2,000 characters.",
+          );
+        }
+        const conversationId = genie.getConversationId(userId, body.conversation_id);
+        response.writeHead(200, {
+          "cache-control": "no-cache, no-transform",
+          "connection": "keep-alive",
+          "content-type": "text/event-stream; charset=utf-8",
+          "x-accel-buffering": "no",
+          "x-content-type-options": "nosniff",
+        });
+        response.flushHeaders?.();
+        const controller = new AbortController();
+        response.once("close", () => controller.abort());
+        writeSse(response, "conversation", { conversation_id: conversationId });
+        try {
+          await genie.runTurn({
+            userId,
+            conversationId,
+            message: body.message,
+            accessToken,
+            mcpUrl: localMcpUrl(),
+            signal: controller.signal,
+            sendEvent: (event, data) => writeSse(response, event, data),
+          });
+          writeSse(response, "done", {});
+        } catch (error) {
+          if (!controller.signal.aborted && !response.destroyed) {
+            const code = typeof error?.code === "string" ? error.code : "genie_failed";
+            log(`genie_turn_failed code=${code}`);
+            writeSse(response, "error", {
+              code,
+              message: error instanceof GenieAgentError
+                ? error.message
+                : "Genie could not complete this request. Try again.",
+            });
+          }
+        } finally {
+          if (!response.destroyed) {
+            response.end();
+          }
+        }
         return;
       }
 
@@ -663,6 +847,7 @@ export function createApiServer({
         || error instanceof CatalogServiceError
         || error instanceof CartServiceError
         || error instanceof OrderServiceError
+        || error instanceof GenieAgentError
       ) {
         sendError(response, error);
         return;
@@ -671,11 +856,12 @@ export function createApiServer({
     }
   }
 
-  return createServer((request, response) => {
+  server = createServer((request, response) => {
     void handleRequest(request, response).catch((error) => {
       sendUnexpectedError(response, log, "request_handler_rejected", error);
     });
   });
+  return server;
 }
 
 export function createHealthServer(options = {}) {

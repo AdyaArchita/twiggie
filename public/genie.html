@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <meta name="theme-color" content="#143b29">
+    <title>Twiggy Genie</title>
+    <link rel="stylesheet" href="/genie.css">
+    <script src="/genie.js" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to main content</a>
+
+    <header class="site-header">
+      <a class="brand" href="/genie" aria-label="Twiggy Genie home">
+        <span class="brand-mark" aria-hidden="true">t</span>
+        <span class="brand-wordmark">twiggy <b>genie</b></span>
+      </a>
+      <p class="header-tagline">Good food, thoughtfully ordered.</p>
+    </header>
+
+    <main id="main-content">
+      <section id="session-loading" class="session-loading" role="status" aria-live="polite">
+        <div class="loading-orb" aria-hidden="true"></div>
+        <p>Checking your Twiggy session…</p>
+      </section>
+
+      <section id="login-panel" class="login-panel auth-layout" aria-labelledby="login-title" hidden>
+        <div class="auth-story">
+          <p class="eyebrow">Your food, your rules</p>
+          <h1 id="login-title">A little more genie in your meal.</h1>
+          <p class="auth-lead">
+            Tell Genie what you feel like eating. Your diet, allergens, budget and delivery address
+            travel with every search.
+          </p>
+
+          <div class="sample-preview" aria-hidden="true">
+            <div class="sample-bubble">Spicy vegetarian dinner under ₹300, no peanuts</div>
+            <div class="sample-reply">
+              <p class="sample-meta">Searched open kitchens · filtered dairy &amp; peanut rules</p>
+              <div class="sample-line">
+                <span class="food-mark food-mark-veg"></span>
+                <span class="sample-dish">Paneer Pepper Dosa</span>
+                <strong>₹240</strong>
+              </div>
+              <div class="sample-line">
+                <span class="food-mark food-mark-veg"></span>
+                <span class="sample-dish">Ghee Roast Masala</span>
+                <strong>₹195</strong>
+              </div>
+            </div>
+          </div>
+
+          <ul class="auth-benefits">
+            <li>Open restaurants and dishes filtered to your profile</li>
+            <li>Every MCP tool call and cart change shown live</li>
+            <li>Order preview and explicit consent before placing</li>
+          </ul>
+          <p class="privacy-note">Your account and order details stay with Twiggy.</p>
+        </div>
+
+        <div class="auth-card">
+          <div class="auth-tabs" role="tablist" aria-label="Account access">
+            <button id="show-login" class="auth-tab is-active" type="button" role="tab"
+              aria-selected="true" aria-controls="login-form">Sign in</button>
+            <button id="show-signup" class="auth-tab" type="button" role="tab"
+              aria-selected="false" aria-controls="signup-form">Create account</button>
+          </div>
+
+          <form id="login-form" autocomplete="on" role="tabpanel" aria-labelledby="show-login">
+            <p class="form-intro">Welcome back. Sign in to pick up where you left off.</p>
+            <label class="field">
+              <span>Email</span>
+              <input name="email" type="email" autocomplete="username" placeholder="you@example.com" required>
+            </label>
+            <label class="field">
+              <span>Password</span>
+              <span class="password-field">
+                <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+                <button class="toggle-password" type="button" data-target="login-password" aria-label="Show password" aria-pressed="false">Show</button>
+              </span>
+            </label>
+            <p id="login-error" class="error-message" role="alert"></p>
+            <button id="login-submit" class="btn-primary" type="submit">Sign in</button>
+          </form>
+
+          <form id="signup-form" autocomplete="on" role="tabpanel" aria-labelledby="show-signup" hidden>
+            <p class="form-intro">Set your food preferences once; Genie applies them to every search and order.</p>
+            <label class="field">
+              <span>Email</span>
+              <input name="email" type="email" autocomplete="email" placeholder="you@example.com" required>
+            </label>
+            <label class="field">
+              <span>Password <small class="field-hint">At least 12 characters</small></span>
+              <span class="password-field">
+                <input id="signup-password" name="password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required>
+                <button class="toggle-password" type="button" data-target="signup-password" aria-label="Show password" aria-pressed="false">Show</button>
+              </span>
+            </label>
+            <div class="form-grid">
+              <label class="field">
+                <span>City</span>
+                <select name="city" autocomplete="address-level2" required>
+                  <option value="">Choose a city</option>
+                  <option value="Bengaluru">Bengaluru</option>
+                  <option value="Chennai">Chennai</option>
+                  <option value="Delhi">Delhi</option>
+                  <option value="Hyderabad">Hyderabad</option>
+                  <option value="Mumbai">Mumbai</option>
+                  <option value="Pune">Pune</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Default meal budget</span>
+                <span class="input-with-prefix">
+                  <span aria-hidden="true">₹</span>
+                  <input name="default_budget" type="number" min="1" max="100000" step="1"
+                    inputmode="numeric" value="500" required>
+                </span>
+              </label>
+            </div>
+
+            <fieldset class="choice-fieldset">
+              <legend>Diet</legend>
+              <div class="choice-grid">
+                <label class="choice-chip"><input type="radio" name="diet" value="veg" checked><span>Vegetarian</span></label>
+                <label class="choice-chip"><input type="radio" name="diet" value="jain"><span>Jain</span></label>
+                <label class="choice-chip"><input type="radio" name="diet" value="eggetarian"><span>Eggetarian</span></label>
+                <label class="choice-chip"><input type="radio" name="diet" value="nonveg"><span>Non-veg</span></label>
+              </div>
+            </fieldset>
+
+            <label class="field">
+              <span>Delivery address</span>
+              <input name="address" autocomplete="street-address" minlength="5" maxlength="200"
+                placeholder="House, street and area" required>
+            </label>
+
+            <fieldset class="choice-fieldset">
+              <legend>Allergens to avoid <small class="field-hint">Choose all that apply</small></legend>
+              <div class="choice-grid allergen-choices">
+                <label class="choice-chip choice-avoid"><input type="checkbox" name="allergens" value="peanut"><span>Peanut</span></label>
+                <label class="choice-chip choice-avoid"><input type="checkbox" name="allergens" value="tree_nut"><span>Tree nut</span></label>
+                <label class="choice-chip choice-avoid"><input type="checkbox" name="allergens" value="dairy"><span>Dairy</span></label>
+                <label class="choice-chip choice-avoid"><input type="checkbox" name="allergens" value="gluten"><span>Gluten</span></label>
+                <label class="choice-chip choice-avoid"><input type="checkbox" name="allergens" value="soy"><span>Soy</span></label>
+                <label class="choice-chip choice-avoid"><input type="checkbox" name="allergens" value="shellfish"><span>Shellfish</span></label>
+                <label class="choice-chip choice-avoid"><input type="checkbox" name="allergens" value="egg"><span>Egg</span></label>
+              </div>
+            </fieldset>
+
+            <p id="signup-error" class="error-message" role="alert"></p>
+            <button id="signup-submit" class="btn-primary" type="submit">Create account</button>
+          </form>
+
+          <div id="local-mock-entry" class="local-mock-entry" hidden>
+            <div class="divider"><span>or test locally</span></div>
+            <button id="start-local-mock" class="demo-button" type="button">Try the local demo</button>
+            <p>LOCAL ONLY · Sample SSE responses in this browser. Off in production. No Gemini call, account or real order.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="genie-app" class="app-shell" aria-label="Twiggy Genie chat" hidden>
+        <div class="app-heading">
+          <div>
+            <p class="eyebrow">Personal food assistant</p>
+            <h1>What sounds good?</h1>
+          </div>
+          <div class="heading-actions">
+            <span id="session-badge" class="session-badge">Signed in</span>
+            <button id="new-chat" class="quiet-button" type="button">New chat</button>
+            <button id="sign-out" class="quiet-button" type="button">Sign out</button>
+          </div>
+        </div>
+
+        <div id="mock-banner" class="mock-banner" role="status" hidden>
+          <div class="mock-banner-copy">
+            <strong>LOCAL MOCK MODE · simulated SSE data only</strong>
+            <p>Disabled in production. Nothing is sent to Gemini or a restaurant; orders, approvals and updates are local examples.</p>
+          </div>
+          <div class="mock-actions">
+            <button id="mock-nut-allergy" class="mock-chip" type="button">Nut allergy</button>
+            <button id="mock-approval" class="mock-chip" type="button">Approval &gt; ₹2,000</button>
+            <button id="mock-busy" class="mock-chip" type="button">Model busy (429)</button>
+            <button id="mock-error" class="mock-chip" type="button">Tool error</button>
+            <button id="mock-empty" class="mock-chip" type="button">Empty search</button>
+          </div>
+        </div>
+
+        <div class="workspace">
+          <section class="chat-panel" aria-label="Conversation">
+            <div id="messages" class="messages" role="log" aria-live="polite" aria-relevant="additions text"></div>
+            <div class="composer-shell">
+              <p id="chat-status" class="chat-status" role="status" aria-live="polite"></p>
+              <form id="chat-form" class="chat-form">
+                <label class="visually-hidden" for="message-input">Message Genie</label>
+                <div class="composer-box">
+                  <textarea id="message-input" name="message" rows="2" maxlength="2000"
+                    placeholder="Try “something spicy under ₹300, no peanuts”" required></textarea>
+                  <div class="composer-controls">
+                    <button id="cancel-response" class="stop-button" type="button" hidden>Stop</button>
+                    <button id="send-message" class="send-button" type="submit">Send</button>
+                  </div>
+                </div>
+                <div class="composer-footer">
+                  <span>Genie shows an order preview and waits for your “yes” before ordering.</span>
+                  <span id="char-count" class="char-count" aria-hidden="true">0 / 2000</span>
+                </div>
+              </form>
+            </div>
+          </section>
+
+          <aside id="cart-panel" class="cart-panel" aria-labelledby="cart-title">
+            <div class="cart-vein-accent" aria-hidden="true"></div>
+            <div class="cart-inner">
+              <div class="cart-heading">
+                <div>
+                  <p class="cart-eyebrow">Live cart</p>
+                  <h2 id="cart-title">Your cart</h2>
+                </div>
+                <span id="cart-count" class="count-pill" aria-label="Items in cart">0</span>
+                <button id="close-mobile-cart" class="cart-close-button" type="button" aria-label="Close cart">Close</button>
+              </div>
+
+              <div class="cart-status-row">
+                <p id="cart-status" class="cart-status" role="status">Loading your cart…</p>
+                <button id="retry-cart" class="cart-retry-button" type="button" hidden>Retry</button>
+              </div>
+
+              <div id="cart-skeleton" class="cart-skeleton" aria-hidden="true" hidden>
+                <div class="skeleton-line"></div>
+                <div class="skeleton-line short"></div>
+                <div class="skeleton-line"></div>
+              </div>
+
+              <ul id="cart-items" class="cart-items"></ul>
+
+              <div class="cart-footer">
+                <div id="cart-budget-block" class="cart-budget-block" hidden>
+                  <div class="cart-budget-meta">
+                    <span id="cart-budget-label">Default budget</span>
+                    <span id="cart-budget-value"></span>
+                  </div>
+                  <progress id="cart-budget-progress" class="budget-progress" max="100" value="0"></progress>
+                </div>
+
+                <div class="cart-total">
+                  <span>Subtotal</span>
+                  <strong id="cart-total">₹0.00</strong>
+                </div>
+
+                <p id="cart-warning" class="cart-warning" hidden></p>
+
+                <button id="cart-preview" class="cart-preview-button" type="button" disabled>Review order</button>
+                <p class="cart-note">Final price, budget warning and delivery address are confirmed in your preview.</p>
+              </div>
+            </div>
+          </aside>
+        </div>
+
+        <button id="mobile-cart-button" class="mobile-cart-button" type="button" hidden aria-controls="cart-panel" aria-expanded="false">
+          <span class="mobile-cart-label">
+            <span class="mobile-cart-badge" id="mobile-cart-count">0</span>
+            <span>View cart</span>
+          </span>
+          <strong id="mobile-cart-total">₹0.00</strong>
+        </button>
+        <button id="cart-scrim" class="cart-scrim" type="button" aria-label="Close cart" hidden></button>
+
+        <p class="cold-start-note">Twiggy may take a little while to wake after being idle. Your chat will keep loading.</p>
+      </section>
+    </main>
+  </body>
+</html>

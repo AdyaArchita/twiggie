@@ -1,11 +1,9 @@
 # Twiggy Genie
 
-This repository currently contains the health-check service, catalog migration
-and seed foundation, auth/profile API, catalog search/menu API, single-
-restaurant cart API, and checkout API. The MCP server and LLM-backed Genie
-application are at different stages: the authenticated Streamable HTTP MCP
-server is implemented at `/mcp`; the LLM-backed Genie web application is not.
-Genie's later-turn checkout consent gate is implemented for integration.
+This repository contains the Twiggy commerce API, authenticated Streamable
+HTTP MCP server at `/mcp`, and Genie, Twiggy's browser-based food-ordering
+assistant at `/genie`. Genie uses the same MCP tools as outside clients and
+enforces its later-turn checkout consent gate in server-side code.
 
 ## Health endpoint
 
@@ -34,6 +32,60 @@ npm ci
 npm test
 npm start
 ```
+
+For Genie chat, set `GEMINI_API_KEY` in the server environment. Optionally set
+`GEMINI_MODEL`; it defaults to `gemini-3.5-flash-lite`. The web client never
+receives either value; the server calls Gemini's OpenAI-compatible Chat
+Completions API at
+`https://generativelanguage.googleapis.com/v1beta/openai/chat/completions` and
+connects to the local `/mcp` endpoint using a short-lived token minted from the
+signed-in user's HttpOnly browser session. Genie requires the database to be
+migrated and seeded as described below.
+
+### Local UI demo (no Gemini or database)
+
+To exercise the chat layout and sample SSE flow without an account, database or
+Gemini key, opt in when starting the local server:
+
+```powershell
+$env:GENIE_LOCAL_MOCK = "true"
+npm start
+```
+
+Open `http://localhost:3000/genie` and choose **Try the local demo**. This mode
+shows a persistent local-demo label and uses browser-only sample restaurant,
+menu, cart and order data. It can simulate a high-value approval preview, a
+model-busy response and order-status updates; it never calls the chat, cart or
+order APIs and cannot approve or submit an actual order. The simulated order
+also requires a preview followed by “yes” in a later turn. The server only
+exposes this mode when explicitly enabled outside production; it is always
+disabled when `NODE_ENV=production` or Render's `RENDER=true` is present.
+`GENIE_LOCAL_MOCK` is not a production setting.
+
+To try Genie locally:
+
+1. Configure `DATABASE_URL`, `AUTH_TOKEN_SECRET` (at least 32 bytes), and
+   `GEMINI_API_KEY` in your local server environment. Set `GEMINI_MODEL` only
+   if you want to override the default. Never put these values in a browser
+   bundle or commit them.
+2. Run `npm start` and open `http://localhost:3000/genie`.
+3. Use **Create account** to register with an address and profile, or **Sign
+   in** with an existing normal account. Evaluation-token accounts cannot
+   create browser sessions.
+4. Ask for food, inspect the visible tool trace and cart, then review the order
+   preview. Genie only calls `place_order` after a separate, explicit “yes” in a
+   later chat turn. Above ₹2,000, the existing first-party browser approval is
+   still required; a chat confirmation does not replace it.
+
+The chat endpoint streams server-sent events from `POST /api/genie/chat`. It
+requires the browser session cookie, same-origin request and CSRF token. The
+agent's conversations are in-memory, scoped to the authenticated user, and
+expire after an hour; start a new chat if the server restarts or a conversation
+expires. Gemini rate limits are shown as “Gemini is busy right now. Please try
+again shortly.” Genie does not blindly retry a rate-limited request or repeat
+`place_order`; if a response is interrupted after an order tool succeeded,
+check order status before asking again. Stopping a response does not undo an
+order action that already completed.
 
 ## Commerce database foundation
 
