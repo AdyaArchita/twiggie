@@ -5,6 +5,69 @@ const browserApprovalThresholdPaise = 200_000;
 const previewTtlMs = 10 * 60_000;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+export const ORDER_STATUS_SCHEDULE = Object.freeze([
+  Object.freeze({ status: "PLACED", afterMs: 0 }),
+  Object.freeze({ status: "ACCEPTED", afterMs: 5 * 60_000 }),
+  Object.freeze({ status: "PREPARING", afterMs: 10 * 60_000 }),
+  Object.freeze({ status: "OUT_FOR_DELIVERY", afterMs: 18 * 60_000 }),
+  Object.freeze({ status: "DELIVERED", afterMs: 25 * 60_000 }),
+]);
+
+export function deriveSimulatedOrderStatus(currentStatus, createdAt, currentTime) {
+  if (currentStatus === "CANCELLED" || currentStatus === "DELIVERED") {
+    return currentStatus;
+  }
+  const currentIndex = ORDER_STATUS_SCHEDULE.findIndex((stage) => stage.status === currentStatus);
+  if (currentIndex < 0) {
+    return currentStatus;
+  }
+  const elapsedMs = Math.max(0, toDate(currentTime).getTime() - toDate(createdAt).getTime());
+  let targetIndex = currentIndex;
+  for (let index = currentIndex + 1; index < ORDER_STATUS_SCHEDULE.length; index += 1) {
+    if (elapsedMs >= ORDER_STATUS_SCHEDULE[index].afterMs) {
+      targetIndex = index;
+    }
+  }
+  return ORDER_STATUS_SCHEDULE[targetIndex].status;
+}
+
+async function syncSimulatedOrderStatus(client, userId, orderId, currentTime) {
+  const result = await client.query(
+    `SELECT status, created_at
+     FROM twiggie_commerce.orders
+     WHERE id = $1 AND user_id = $2
+     FOR UPDATE`,
+    [orderId, userId],
+  );
+  const order = result.rows[0];
+  if (!order) {
+    throw new OrderServiceError(404, "order_not_found", "Order was not found.");
+  }
+  const nextStatus = deriveSimulatedOrderStatus(order.status, order.created_at, currentTime);
+  if (nextStatus === order.status) {
+    return order.status;
+  }
+  const startIndex = ORDER_STATUS_SCHEDULE.findIndex((stage) => stage.status === order.status);
+  const endIndex = ORDER_STATUS_SCHEDULE.findIndex((stage) => stage.status === nextStatus);
+  for (let index = startIndex; index < endIndex; index += 1) {
+    const previous = ORDER_STATUS_SCHEDULE[index].status;
+    const next = ORDER_STATUS_SCHEDULE[index + 1].status;
+    await client.query(
+      `INSERT INTO twiggie_commerce.order_status_events
+        (order_id, previous_status, next_status, actor, created_at)
+       VALUES ($1, $2, $3, 'SIMULATOR', $4)`,
+      [orderId, previous, next, new Date(toDate(order.created_at).getTime() + ORDER_STATUS_SCHEDULE[index + 1].afterMs)],
+    );
+  }
+  await client.query(
+    `UPDATE twiggie_commerce.orders
+     SET status = $3, updated_at = $4
+     WHERE id = $1 AND user_id = $2`,
+    [orderId, userId, nextStatus, currentTime],
+  );
+  return nextStatus;
+}
+
 export class OrderServiceError extends Error {
   constructor(status, code, message) {
     super(message);
@@ -722,31 +785,22 @@ export function createOrderService({ pool, now = () => new Date() }) {
 
     async trackOrder(userId, orderIdInput) {
       const orderId = requireIdentifier(orderIdInput, "order_id", uuidPattern);
-      return withTransaction(
-        pool,
-        (client) => readOrder(client, userId, orderId),
-        { readOnly: true },
-      );
+      const currentTime = toDate(now());
+      return withTransaction(pool, async (client) => {
+        await syncSimulatedOrderStatus(client, userId, orderId, currentTime);
+        return readOrder(client, userId, orderId);
+      });
     },
 
     async cancelOrder(userId, orderIdInput) {
       const orderId = requireIdentifier(orderIdInput, "order_id", uuidPattern);
+      const currentTime = toDate(now());
       return withTransaction(pool, async (client) => {
-        const result = await client.query(
-          `SELECT status
-           FROM twiggie_commerce.orders
-           WHERE id = $1 AND user_id = $2
-           FOR UPDATE`,
-          [orderId, userId],
-        );
-        const order = result.rows[0];
-        if (!order) {
-          throw new OrderServiceError(404, "order_not_found", "Order was not found.");
-        }
-        if (order.status === "CANCELLED") {
+        const status = await syncSimulatedOrderStatus(client, userId, orderId, currentTime);
+        if (status === "CANCELLED") {
           return readOrder(client, userId, orderId);
         }
-        if (order.status !== "PLACED") {
+        if (status !== "PLACED") {
           throw new OrderServiceError(
             409,
             "order_not_cancellable",
@@ -754,7 +808,6 @@ export function createOrderService({ pool, now = () => new Date() }) {
           );
         }
 
-        const currentTime = toDate(now());
         await client.query(
           `UPDATE twiggie_commerce.orders
            SET status = 'CANCELLED', updated_at = $3
