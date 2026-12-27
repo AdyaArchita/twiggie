@@ -953,6 +953,34 @@ test("catalog migrations and seeding are repeatable on twiggie-dev", {
     assert.equal(staleCartPlacement.status, 409);
     assert.equal((await staleCartPlacement.json()).error.code, "cart_changed");
 
+    const allergenChangedUser = await createEvalAccessToken(cartSafeDish.price, []);
+    await cartRequest("/api/cart/items", {
+      method: "POST",
+      accessToken: allergenChangedUser.token,
+      body: { dish_id: cartPeanutDish.id },
+    });
+    const allergenPreviewResponse = await orderRequest("/api/orders/preview", {
+      accessToken: allergenChangedUser.token,
+    });
+    const allergenPreview = await allergenPreviewResponse.json();
+    await authService.updateProfile(allergenChangedUser.userId, {
+      allergens: ["peanut"],
+    });
+    const allergenBlockedPlacement = await orderRequest("/api/orders", {
+      accessToken: allergenChangedUser.token,
+      body: {
+        confirmation_id: allergenPreview.confirmation_id,
+        idempotency_key: "allergen-added-after-preview",
+      },
+    });
+    assert.equal(allergenBlockedPlacement.status, 409);
+    assert.equal((await allergenBlockedPlacement.json()).error.code, "allergen_conflict");
+    const allergenBlockedOrderCount = await pool.query(
+      "SELECT count(*)::integer AS order_count FROM twiggie_commerce.orders WHERE user_id = $1",
+      [allergenChangedUser.userId],
+    );
+    assert.equal(allergenBlockedOrderCount.rows[0].order_count, 0);
+
     const priceChangedUser = await createEvalAccessToken(cartSafeDish.price);
     await cartRequest("/api/cart/items", {
       method: "POST",
