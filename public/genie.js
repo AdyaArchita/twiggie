@@ -422,6 +422,9 @@ function setBusy(value) {
   stopButton.hidden = !value;
   document.querySelector("#new-chat").disabled = value;
   cartPreviewButton.disabled = value || !Number(cartCount.textContent);
+  for (const el of messages.querySelectorAll("[data-busy-lock]")) {
+    el.disabled = value;
+  }
   if (!value) {
     clearTypingIndicator();
     activeController = null;
@@ -844,6 +847,9 @@ function renderRestaurantCards(items) {
     const viewMenu = document.createElement("button");
     viewMenu.type = "button";
     viewMenu.textContent = restaurant.is_open_now === false ? "Currently closed" : "View menu";
+    if (restaurant.is_open_now !== false) {
+      viewMenu.dataset.busyLock = "";
+    }
     viewMenu.disabled = restaurant.is_open_now === false || busy;
     viewMenu.addEventListener("click", () => {
       void sendMessage(`Show me the menu at ${restaurant.name}.`);
@@ -910,6 +916,7 @@ function renderDishCards(result) {
     const add = document.createElement("button");
     add.type = "button";
     add.textContent = "Add to cart";
+    add.dataset.busyLock = "";
     add.disabled = busy;
     add.addEventListener("click", () => {
       void sendMessage(`Add ${dish.name} from ${restaurantName ?? "the menu"} to my cart.`);
@@ -936,6 +943,7 @@ function supersedeActivePreview(reasonText = "Replaced by a newer update.") {
   }
   const confirmButton = activePreviewCard.querySelector(".confirm-order");
   if (confirmButton) {
+    confirmButton.removeAttribute("data-busy-lock");
     confirmButton.disabled = true;
   }
   const note = activePreviewCard.querySelector(".preview-note");
@@ -957,6 +965,7 @@ function markActivePreviewOrdered() {
   }
   const confirmButton = activePreviewCard.querySelector(".confirm-order");
   if (confirmButton) {
+    confirmButton.removeAttribute("data-busy-lock");
     confirmButton.disabled = true;
     confirmButton.textContent = "Order placed";
   }
@@ -1080,6 +1089,7 @@ function renderPreview(preview) {
   confirm.className = "confirm-order";
   confirm.type = "button";
   confirm.textContent = `Yes, place this order · ${money(preview.total_paise)}`;
+  confirm.dataset.busyLock = "";
   confirm.disabled = busy;
   confirm.addEventListener("click", () => {
     if (confirm.disabled || busy) {
